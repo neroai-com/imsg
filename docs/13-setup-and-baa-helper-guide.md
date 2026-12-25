@@ -90,7 +90,7 @@ Run the same binary in server mode on your Mac mini or iOS device (forward via S
 ./identityservicesd serve 8787 "<random-bearer-token>"
 ```
 
-Then pass `--baa-url "http://127.0.0.1:8787" --baa-token "<random-bearer-token>"`.
+Then pass `--baa-url "http://127.0.0.1:8787"` and supply the bearer token via `IMSG_BAA_TOKEN` or `--baa-token-file <PATH>` (`0600`). Do not pass `--baa-token` on the command line.
 
 ### Helper Wire Protocol (`imsg::ids::RemoteBaaSigner`)
 

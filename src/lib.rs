@@ -30,7 +30,7 @@ pub mod store;
 #[cfg(not(feature = "adi-wasm"))]
 pub use client::{AuthOutcome, Client};
 #[cfg(not(feature = "adi-wasm"))]
-pub use store::LocalStore;
+pub use store::{AttemptLedger, LocalStore, StateDirLock};
 #[cfg(not(feature = "adi-wasm"))]
 pub use apns::{Courier, CourierLifecycle};
 #[cfg(not(feature = "adi-wasm"))]

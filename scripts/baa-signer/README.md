@@ -75,9 +75,8 @@ Run the signer as a loopback HTTP server on your Mac mini or iOS device (forward
 Use from any host:
 
 ```bash
-imsg register --handle you@example.com \
-  --baa-url "http://127.0.0.1:8787" \
-  --baa-token "<random-bearer-token>"
+IMSG_BAA_TOKEN="<random-bearer-token>" imsg register --handle you@example.com \
+  --baa-url "http://127.0.0.1:8787"
 ```
 
 ## Helper Wire Protocol (`imsg::ids::RemoteBaaSigner`)
