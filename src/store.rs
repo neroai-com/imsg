@@ -203,7 +203,10 @@ impl LocalStore {
         }
         let home = std::env::var("HOME")
             .map_err(|_| IMessageError::Storage("HOME unset; set LIVE_STATE_DIR".into()))?;
-        Ok(PathBuf::from(home).join(".local").join("share").join("imsg"))
+        Ok(PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("imsg"))
     }
 
     /// Open (or initialize) a [`LocalStore`] in `dir`. Ensures `dir` exists
@@ -491,7 +494,11 @@ impl LocalStore {
             .values()
             .filter(|m| m.chat_id == chat_id)
             .collect();
-        list.sort_by(|a, b| a.timestamp_ns.cmp(&b.timestamp_ns).then_with(|| a.guid.cmp(&b.guid)));
+        list.sort_by(|a, b| {
+            a.timestamp_ns
+                .cmp(&b.timestamp_ns)
+                .then_with(|| a.guid.cmp(&b.guid))
+        });
         list
     }
 
@@ -634,9 +641,7 @@ impl LocalStore {
     /// Explicitly associate a `group_id` UUID with a participant set.
     pub fn set_group_id(&mut self, participants: &[String], group_id: &str) {
         let key = Self::thread_key(participants);
-        self.data
-            .thread_group_ids
-            .insert(key, group_id.to_string());
+        self.data.thread_group_ids.insert(key, group_id.to_string());
     }
 }
 
@@ -660,6 +665,218 @@ fn ensure_dir_0700(dir: &Path) -> Result<()> {
             .map_err(|e| IMessageError::Storage(format!("create store dir: {e}")))?;
     }
     Ok(())
+}
+
+/// Atomically write `bytes` to `path` with mode `0600` on Unix.
+pub fn save_bytes_0600(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_atomic_0600(path, bytes)
+}
+
+/// Exclusive non-blocking advisory lock on `<state_dir>/.imsg.lock`.
+///
+/// Held for the lifetime of this guard so two concurrent `imsg` processes
+/// cannot mutate PQ3 ratchet or auth state at the same time.
+#[derive(Debug)]
+pub struct StateDirLock {
+    _file: std::fs::File,
+}
+
+impl StateDirLock {
+    /// Acquire an exclusive lock for `dir`. Fails immediately if another
+    /// process already holds the lock.
+    pub fn acquire(dir: impl AsRef<Path>) -> Result<Self> {
+        let dir = dir.as_ref();
+        ensure_dir_0700(dir)?;
+        let path = dir.join(".imsg.lock");
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&path).map_err(|e| {
+            IMessageError::Storage(format!("open state lock {}: {e}", path.display()))
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+        match file.try_lock() {
+            Ok(()) => Ok(Self { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) => Err(IMessageError::Storage(format!(
+                "state directory {} is locked by another imsg process",
+                dir.display()
+            ))),
+            Err(std::fs::TryLockError::Error(e)) => Err(IMessageError::Storage(format!(
+                "state directory lock {}: {e}",
+                path.display()
+            ))),
+        }
+    }
+}
+
+/// Login attempt counters persisted in `attempt_ledger.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoginAttemptRecord {
+    /// Unix timestamp of the most recent login attempt.
+    #[serde(default)]
+    pub last_attempt_s: Option<u64>,
+    /// Unix timestamp of the most recent failed login attempt.
+    #[serde(default)]
+    pub last_failure_s: Option<u64>,
+    /// Consecutive failed login attempts since the last success.
+    #[serde(default)]
+    pub consecutive_failures: u32,
+}
+
+/// Registration attempt counters persisted in `attempt_ledger.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterAttemptRecord {
+    /// Attempt timestamps keyed by hardware serial (`"default"` if unknown).
+    #[serde(default)]
+    pub attempts_by_serial: BTreeMap<String, Vec<u64>>,
+    /// Unix timestamp of the most recent failed registration attempt.
+    #[serde(default)]
+    pub last_failure_s: Option<u64>,
+    /// Consecutive failed registration attempts since the last success.
+    #[serde(default)]
+    pub consecutive_failures: u32,
+}
+
+/// Persisted circuit-breaker ledger for login and IDS registration.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttemptLedger {
+    /// Login attempt history.
+    #[serde(default)]
+    pub login: LoginAttemptRecord,
+    /// Registration attempt history.
+    #[serde(default)]
+    pub register: RegisterAttemptRecord,
+}
+
+/// Cooldown after a failed login or registration attempt.
+pub const ATTEMPT_FAILURE_COOLDOWN_SECS: u64 = 60;
+/// Maximum recorded registration attempts per hardware serial before refusing.
+pub const REGISTER_SERIAL_ATTEMPT_CAP: usize = 8;
+
+impl AttemptLedger {
+    const FILENAME: &'static str = "attempt_ledger.json";
+
+    /// Load the ledger from `dir`, or return an empty ledger if none exists.
+    pub fn load(dir: impl AsRef<Path>) -> Result<Self> {
+        let path = dir.as_ref().join(Self::FILENAME);
+        match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|e| IMessageError::Storage(format!("attempt ledger decode: {e}"))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(IMessageError::Storage(format!("attempt ledger read: {e}"))),
+        }
+    }
+
+    /// Persist the ledger atomically at `0600`.
+    pub fn save(&self, dir: impl AsRef<Path>) -> Result<()> {
+        let dir = dir.as_ref();
+        ensure_dir_0700(dir)?;
+        let bytes = serde_json::to_vec_pretty(self)
+            .map_err(|e| IMessageError::Storage(format!("attempt ledger encode: {e}")))?;
+        save_bytes_0600(&dir.join(Self::FILENAME), &bytes)
+    }
+
+    /// Refuse login while a failure cooldown is active.
+    pub fn check_login_cooldown(&self, now_s: u64) -> Result<()> {
+        if let Some(failed_at) = self.login.last_failure_s {
+            let elapsed = now_s.saturating_sub(failed_at);
+            if elapsed < ATTEMPT_FAILURE_COOLDOWN_SECS {
+                let wait = ATTEMPT_FAILURE_COOLDOWN_SECS - elapsed;
+                return Err(IMessageError::Auth(format!(
+                    "login failed recently; wait {wait}s before retrying to protect Anisette machine IDs"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Record a login attempt timestamp.
+    pub fn record_login_attempt(&mut self, now_s: u64) {
+        self.login.last_attempt_s = Some(now_s);
+    }
+
+    /// Record a failed login and start the cooldown.
+    pub fn record_login_failure(&mut self, now_s: u64) {
+        self.login.last_attempt_s = Some(now_s);
+        self.login.last_failure_s = Some(now_s);
+        self.login.consecutive_failures = self.login.consecutive_failures.saturating_add(1);
+    }
+
+    /// Clear consecutive login failures after a successful login.
+    pub fn record_login_success(&mut self, now_s: u64) {
+        self.login.last_attempt_s = Some(now_s);
+        self.login.consecutive_failures = 0;
+    }
+
+    /// Refuse registration while a failure cooldown is active.
+    pub fn check_register_cooldown(&self, now_s: u64) -> Result<()> {
+        if let Some(failed_at) = self.register.last_failure_s {
+            let elapsed = now_s.saturating_sub(failed_at);
+            if elapsed < ATTEMPT_FAILURE_COOLDOWN_SECS {
+                let wait = ATTEMPT_FAILURE_COOLDOWN_SECS - elapsed;
+                return Err(IMessageError::Ids(format!(
+                    "registration failed recently; wait {wait}s before retrying to protect Apple's per-serial slot limit"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse when this serial already has [`REGISTER_SERIAL_ATTEMPT_CAP`] attempts.
+    pub fn check_register_slot_cap(&self, serial: &str, allow_override: bool) -> Result<()> {
+        let key = if serial.trim().is_empty() {
+            "default"
+        } else {
+            serial.trim()
+        };
+        let count = self
+            .register
+            .attempts_by_serial
+            .get(key)
+            .map(Vec::len)
+            .unwrap_or(0);
+        if count >= REGISTER_SERIAL_ATTEMPT_CAP && !allow_override {
+            return Err(IMessageError::Ids(format!(
+                "registration attempt cap reached for serial {key} ({count} >= {REGISTER_SERIAL_ATTEMPT_CAP}); \
+                 refusing to protect Apple's ~10 registrations per serial \
+                 (set IMSG_OVERRIDE_REGISTER_SLOT_CAP=1 to override)"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Record a registration attempt for `serial`.
+    pub fn record_register_attempt(&mut self, serial: &str, now_s: u64) {
+        let key = if serial.trim().is_empty() {
+            "default".to_string()
+        } else {
+            serial.trim().to_string()
+        };
+        self.register
+            .attempts_by_serial
+            .entry(key)
+            .or_default()
+            .push(now_s);
+    }
+
+    /// Record a failed registration and start the cooldown.
+    pub fn record_register_failure(&mut self, now_s: u64) {
+        self.register.last_failure_s = Some(now_s);
+        self.register.consecutive_failures = self.register.consecutive_failures.saturating_add(1);
+    }
+
+    /// Clear consecutive registration failures after a successful register.
+    pub fn record_register_success(&mut self) {
+        self.register.consecutive_failures = 0;
+    }
 }
 
 fn write_atomic_0600(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -699,7 +916,9 @@ fn write_atomic_0600(path: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::message_ops::{EditPayload, Reaction, ReactionPayload, RenamePayload, UnsendPayload};
+    use crate::message_ops::{
+        EditPayload, Reaction, ReactionPayload, RenamePayload, UnsendPayload,
+    };
     use crate::messages::{EventMeta, IMMessage};
 
     #[test]
@@ -710,7 +929,10 @@ mod tests {
 
         let msg = IMMessage::new_text(
             "hello",
-            vec!["mailto:alice@example.com".into(), "mailto:bob@example.com".into()],
+            vec![
+                "mailto:alice@example.com".into(),
+                "mailto:bob@example.com".into(),
+            ],
             "mailto:alice@example.com".into(),
         );
         let ev = ReceivedEvent::Message {
@@ -829,6 +1051,79 @@ mod tests {
             ]),
             gid1
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn temp_state_dir(prefix: &str) -> PathBuf {
+        let mut suffix = [0u8; 6];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut suffix);
+        std::env::temp_dir().join(format!("{prefix}-{}", hex::encode(suffix)))
+    }
+
+    #[test]
+    fn state_dir_lock_is_exclusive_and_released_on_drop() {
+        let dir = temp_state_dir("imsg-lock-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = StateDirLock::acquire(&dir).unwrap();
+        let second = StateDirLock::acquire(&dir);
+        assert!(second.is_err(), "second concurrent lock must fail");
+        let msg = second.unwrap_err().to_string();
+        assert!(
+            msg.contains("locked"),
+            "lock error should mention the held lock: {msg}"
+        );
+        drop(first);
+        let third = StateDirLock::acquire(&dir).unwrap();
+        drop(third);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join(".imsg.lock"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attempt_ledger_round_trip_0600_and_circuit_breakers() {
+        let dir = temp_state_dir("imsg-ledger-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut ledger = AttemptLedger::default();
+        ledger.record_login_failure(1_000);
+        ledger.record_register_attempt("default", 1_000);
+        ledger.record_register_failure(1_000);
+        ledger.save(&dir).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join("attempt_ledger.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let loaded = AttemptLedger::load(&dir).unwrap();
+        assert_eq!(loaded.login.consecutive_failures, 1);
+        assert!(loaded.check_login_cooldown(1_030).is_err());
+        assert!(loaded.check_login_cooldown(1_060).is_ok());
+        assert!(loaded.check_register_cooldown(1_030).is_err());
+        assert!(loaded.check_register_cooldown(1_060).is_ok());
+
+        let mut capped = AttemptLedger::default();
+        for i in 0..REGISTER_SERIAL_ATTEMPT_CAP {
+            capped.record_register_attempt("C02TEST", 2_000 + i as u64);
+        }
+        assert!(capped.check_register_slot_cap("C02TEST", false).is_err());
+        assert!(capped.check_register_slot_cap("C02TEST", true).is_ok());
+        assert!(capped.check_register_slot_cap("other", false).is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

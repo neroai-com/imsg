@@ -70,8 +70,7 @@ pub const IDS_DEREGISTER_URL: &str =
     "https://identity.ess.apple.com/WebObjects/TDIdentityService.woa/wa/deregister";
 
 /// Default `id-query` endpoint.
-pub const IDS_QUERY_URL: &str =
-    "https://query.ess.apple.com/WebObjects/QueryService.woa/wa/query";
+pub const IDS_QUERY_URL: &str = "https://query.ess.apple.com/WebObjects/QueryService.woa/wa/query";
 
 /// Default `id-get-handles` endpoint.
 pub const IDS_GET_HANDLES_URL: &str =
@@ -210,7 +209,14 @@ fn random_uuid_v4_upper() -> String {
     b[6] = (b[6] & 0x0F) | 0x40;
     b[8] = (b[8] & 0x3F) | 0x80;
     let h = hex::encode_upper(b);
-    format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    )
 }
 
 fn now_unix_secs() -> u64 {
@@ -257,19 +263,27 @@ fn parse_x509_cert<'a>(der: &'a [u8]) -> Result<ParsedCert<'a>> {
     }
     let (tbs_tag, mut tbs, tbs_raw) = read_der_tlv(&mut cert_seq)?;
     if tbs_tag != 0x30 {
-        return Err(IMessageError::Crypto("X.509 tbsCertificate not a SEQUENCE".into()));
+        return Err(IMessageError::Crypto(
+            "X.509 tbsCertificate not a SEQUENCE".into(),
+        ));
     }
     let (alg_tag, mut alg_seq, _) = read_der_tlv(&mut cert_seq)?;
     if alg_tag != 0x30 {
-        return Err(IMessageError::Crypto("X.509 signatureAlgorithm not a SEQUENCE".into()));
+        return Err(IMessageError::Crypto(
+            "X.509 signatureAlgorithm not a SEQUENCE".into(),
+        ));
     }
     let (oid_tag, sig_alg_oid, _) = read_der_tlv(&mut alg_seq)?;
     if oid_tag != 0x06 {
-        return Err(IMessageError::Crypto("X.509 signatureAlgorithm missing OID".into()));
+        return Err(IMessageError::Crypto(
+            "X.509 signatureAlgorithm missing OID".into(),
+        ));
     }
     let (sig_tag, sig_bits, _) = read_der_tlv(&mut cert_seq)?;
     if sig_tag != 0x03 || sig_bits.is_empty() || sig_bits[0] != 0x00 {
-        return Err(IMessageError::Crypto("X.509 signatureValue invalid BIT STRING".into()));
+        return Err(IMessageError::Crypto(
+            "X.509 signatureValue invalid BIT STRING".into(),
+        ));
     }
     let sig_bytes = &sig_bits[1..];
 
@@ -282,7 +296,9 @@ fn parse_x509_cert<'a>(der: &'a [u8]) -> Result<ParsedCert<'a>> {
     let _issuer = read_der_tlv(&mut tbs)?;
     let (val_tag, mut val_seq, _) = read_der_tlv(&mut tbs)?;
     if val_tag != 0x30 {
-        return Err(IMessageError::Crypto("X.509 validity not a SEQUENCE".into()));
+        return Err(IMessageError::Crypto(
+            "X.509 validity not a SEQUENCE".into(),
+        ));
     }
     let not_before_s = parse_x509_time(&mut val_seq)?;
     let not_after_s = parse_x509_time(&mut val_seq)?;
@@ -293,7 +309,9 @@ fn parse_x509_cert<'a>(der: &'a [u8]) -> Result<ParsedCert<'a>> {
     }
     let (spki_alg_tag, mut spki_alg_seq, _) = read_der_tlv(&mut spki_seq)?;
     if spki_alg_tag != 0x30 {
-        return Err(IMessageError::Crypto("X.509 SPKI alg not a SEQUENCE".into()));
+        return Err(IMessageError::Crypto(
+            "X.509 SPKI alg not a SEQUENCE".into(),
+        ));
     }
     let (spki_oid_tag, spki_alg_oid, _) = read_der_tlv(&mut spki_alg_seq)?;
     if spki_oid_tag != 0x06 {
@@ -301,7 +319,9 @@ fn parse_x509_cert<'a>(der: &'a [u8]) -> Result<ParsedCert<'a>> {
     }
     let (pub_tag, pub_bits, _) = read_der_tlv(&mut spki_seq)?;
     if pub_tag != 0x03 || pub_bits.is_empty() || pub_bits[0] != 0x00 {
-        return Err(IMessageError::Crypto("X.509 SPKI pubkey invalid BIT STRING".into()));
+        return Err(IMessageError::Crypto(
+            "X.509 SPKI pubkey invalid BIT STRING".into(),
+        ));
     }
 
     Ok(ParsedCert {
@@ -721,7 +741,9 @@ impl CourierServerBag {
             inner_owned
                 .as_dictionary()
                 .ok_or_else(|| IMessageError::Plist("courier bag inner plist not a dict".into()))?
-        } else if dict.contains_key("APNSCourierHostname") || dict.contains_key("APNSCourierHostcount") {
+        } else if dict.contains_key("APNSCourierHostname")
+            || dict.contains_key("APNSCourierHostcount")
+        {
             raw_bag = bytes.to_vec();
             signature = Vec::new();
             certs_der = Vec::new();
@@ -1038,14 +1060,18 @@ impl RemoteBaaSigner {
 
     /// Create an HTTP-backed `RemoteBaaSigner` targeting `base_url` with an
     /// optional `Authorization: Bearer <token>` header.
-    pub fn http(base_url: impl Into<String>, bearer_token: Option<String>) -> Self {
+    ///
+    /// `http://` is accepted only for loopback hosts (`127.0.0.1`, `::1`,
+    /// `localhost`). Any non-loopback signer must use `https://`.
+    pub fn http(base_url: impl Into<String>, bearer_token: Option<String>) -> Result<Self> {
         let trimmed = base_url.into().trim_end_matches('/').to_owned();
-        Self {
+        validate_baa_http_url(&trimmed)?;
+        Ok(Self {
             transport: RemoteBaaTransport::Http {
                 base_url: trimmed,
                 bearer_token,
             },
-        }
+        })
     }
 
     /// Run `<cmd> self-test` on a CLI-backed signer (spends zero IDS slots).
@@ -1089,6 +1115,86 @@ impl RemoteBaaSigner {
             .tls_config(crate::tls::apple_tls_config())
             .build()
     }
+}
+
+/// Reject non-loopback `http://` BAA signer URLs so bearer tokens and signing
+/// requests cannot be sent in cleartext off-host.
+fn validate_baa_http_url(url: &str) -> Result<()> {
+    let (scheme, host) = parse_http_url_scheme_host(url)?;
+    match scheme.as_str() {
+        "https" => Ok(()),
+        "http" => {
+            if is_loopback_baa_host(&host) {
+                Ok(())
+            } else {
+                Err(IMessageError::Ids(format!(
+                    "refusing non-loopback BAA signer URL {url:?}: http:// is allowed only for \
+                     127.0.0.1, ::1, or localhost; use https:// for host {host:?}"
+                )))
+            }
+        }
+        other => Err(IMessageError::Ids(format!(
+            "BAA signer URL {url:?} must use http:// (loopback only) or https://, not {other}://"
+        ))),
+    }
+}
+
+fn is_loopback_baa_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+fn parse_http_url_scheme_host(url: &str) -> Result<(String, String)> {
+    let trimmed = url.trim();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return Err(IMessageError::Ids(format!(
+            "BAA signer URL {url:?} is missing a scheme (expected http:// or https://)"
+        )));
+    };
+    if scheme.is_empty() || rest.is_empty() {
+        return Err(IMessageError::Ids(format!(
+            "BAA signer URL {url:?} is missing a scheme or host"
+        )));
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return Err(IMessageError::Ids(format!(
+            "BAA signer URL {url:?} is missing a host"
+        )));
+    }
+    // Host is the substring after the last '@' so userinfo cannot spoof loopback.
+    let hostport = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    let host = if let Some(stripped) = hostport.strip_prefix('[') {
+        let Some((inside, after)) = stripped.split_once(']') else {
+            return Err(IMessageError::Ids(format!(
+                "BAA signer URL {url:?} has an unterminated IPv6 host"
+            )));
+        };
+        if !after.is_empty() && !after.starts_with(':') {
+            return Err(IMessageError::Ids(format!(
+                "BAA signer URL {url:?} has trailing data after the IPv6 host"
+            )));
+        }
+        inside.to_string()
+    } else if hostport.matches(':').count() > 1 {
+        return Err(IMessageError::Ids(format!(
+            "BAA signer URL {url:?} has an IPv6 host that must be bracketed"
+        )));
+    } else {
+        hostport
+            .rsplit_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(hostport)
+            .to_string()
+    };
+    if host.is_empty() {
+        return Err(IMessageError::Ids(format!(
+            "BAA signer URL {url:?} is missing a host"
+        )));
+    }
+    Ok((scheme.to_ascii_lowercase(), host))
 }
 
 impl BaaSigner for RemoteBaaSigner {
@@ -1380,9 +1486,17 @@ impl RegisterRequest {
         }
         if let Some(asig) = auth_sig {
             set_or_push_header(&mut self.headers, "x-auth-user-id-0", self.user_id.clone());
-            set_or_push_header(&mut self.headers, "x-auth-cert-0", b64.encode(&asig.cert_der));
+            set_or_push_header(
+                &mut self.headers,
+                "x-auth-cert-0",
+                b64.encode(&asig.cert_der),
+            );
             set_or_push_header(&mut self.headers, "x-auth-nonce-0", b64.encode(&asig.nonce));
-            set_or_push_header(&mut self.headers, "x-auth-sig-0", b64.encode(&asig.signature));
+            set_or_push_header(
+                &mut self.headers,
+                "x-auth-sig-0",
+                b64.encode(&asig.signature),
+            );
         }
         self
     }
@@ -1400,9 +1514,21 @@ impl RegisterRequest {
             "x-auth-user-id-1",
             secondary_user_id.to_owned(),
         );
-        set_or_push_header(&mut self.headers, "x-auth-cert-1", b64.encode(&auth_sig.cert_der));
-        set_or_push_header(&mut self.headers, "x-auth-nonce-1", b64.encode(&auth_sig.nonce));
-        set_or_push_header(&mut self.headers, "x-auth-sig-1", b64.encode(&auth_sig.signature));
+        set_or_push_header(
+            &mut self.headers,
+            "x-auth-cert-1",
+            b64.encode(&auth_sig.cert_der),
+        );
+        set_or_push_header(
+            &mut self.headers,
+            "x-auth-nonce-1",
+            b64.encode(&auth_sig.nonce),
+        );
+        set_or_push_header(
+            &mut self.headers,
+            "x-auth-sig-1",
+            b64.encode(&auth_sig.signature),
+        );
         self
     }
 }
@@ -1578,7 +1704,10 @@ pub fn build_register_request(
         "capabilities".into(),
         plist::Value::Array(vec![plist::Value::Dictionary(cap_entry)]),
     );
-    madrid_svc.insert("service".into(), plist::Value::String(MADRID_SERVICE.into()));
+    madrid_svc.insert(
+        "service".into(),
+        plist::Value::String(MADRID_SERVICE.into()),
+    );
     madrid_svc.insert("sub-services".into(), plist::Value::Array(sub_services));
     madrid_svc.insert("users".into(), plist::Value::Array(users));
 
@@ -1812,7 +1941,10 @@ impl IdsClient {
     ) -> Result<Vec<u8>> {
         let url = self.endpoint(BAG_KEY_AUTHENTICATE_DS, IDS_AUTHENTICATE_DS_URL)?;
         let mut auth_data = plist::Dictionary::new();
-        auth_data.insert("auth-token".into(), plist::Value::String(auth_token.to_owned()));
+        auth_data.insert(
+            "auth-token".into(),
+            plist::Value::String(auth_token.to_owned()),
+        );
 
         let mut body_dict = plist::Dictionary::new();
         body_dict.insert(
@@ -1820,7 +1952,10 @@ impl IdsClient {
             plist::Value::Dictionary(auth_data),
         );
         body_dict.insert("csr".into(), plist::Value::Data(csr_der.to_vec()));
-        body_dict.insert("realm-user-id".into(), plist::Value::String(user_id.to_owned()));
+        body_dict.insert(
+            "realm-user-id".into(),
+            plist::Value::String(user_id.to_owned()),
+        );
 
         let mut xml = Vec::new();
         plist::to_writer_xml(&mut xml, &plist::Value::Dictionary(body_dict))
@@ -1991,14 +2126,20 @@ impl IdsClient {
         let url = self.endpoint(BAG_KEY_VALIDATE_CREDENTIALS, IDS_VALIDATE_CREDENTIALS_URL)?;
         let b64 = base64::engine::general_purpose::STANDARD;
         let mut auth_data = plist::Dictionary::new();
-        auth_data.insert("auth-token".into(), plist::Value::String(auth_token.to_owned()));
+        auth_data.insert(
+            "auth-token".into(),
+            plist::Value::String(auth_token.to_owned()),
+        );
 
         let mut body = plist::Dictionary::new();
         body.insert(
             "authentication-data".into(),
             plist::Value::Dictionary(auth_data),
         );
-        body.insert("realm-user-id".into(), plist::Value::String(user_id.to_owned()));
+        body.insert(
+            "realm-user-id".into(),
+            plist::Value::String(user_id.to_owned()),
+        );
         if let Some(tok) = push_token {
             body.insert("push-token".into(), plist::Value::Data(tok.to_vec()));
         }
@@ -2050,7 +2191,10 @@ impl IdsClient {
             "message-id".into(),
             plist::Value::String(message_guid.to_owned()),
         );
-        body.insert("service".into(), plist::Value::String(MADRID_SERVICE.into()));
+        body.insert(
+            "service".into(),
+            plist::Value::String(MADRID_SERVICE.into()),
+        );
         let mut xml = Vec::new();
         plist::to_writer_xml(&mut xml, &plist::Value::Dictionary(body))
             .map_err(|e| IMessageError::Plist(format!("encode {bag_key}: {e}")))?;
@@ -2078,9 +2222,15 @@ fn validate_apple_https_url(url: &str) -> Result<()> {
         .ok_or_else(|| IMessageError::Ids(format!("IDS URL must use https:// (got {url})")))?;
     let authority = rest.split('/').next().unwrap_or("");
     if authority.is_empty() || authority.contains('@') {
-        return Err(IMessageError::Ids(format!("invalid IDS URL authority: {url}")));
+        return Err(IMessageError::Ids(format!(
+            "invalid IDS URL authority: {url}"
+        )));
     }
-    let host = authority.split(':').next().unwrap_or("").to_ascii_lowercase();
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
     if host != "apple.com" && !host.ends_with(".apple.com") {
         return Err(IMessageError::Ids(format!(
             "refusing non-Apple IDS host '{host}'"
@@ -2177,7 +2327,12 @@ pub fn parse_account_handles_plist(val: &plist::Value) -> Result<AccountHandles>
                 let is_confirmed = match hdict.get("status") {
                     Some(v) if v.as_signed_integer() == Some(5051) => true,
                     Some(v) if v.as_signed_integer() == Some(0) => true,
-                    Some(v) if v.as_string().is_some_and(|s| s.eq_ignore_ascii_case("confirmed")) => true,
+                    Some(v)
+                        if v.as_string()
+                            .is_some_and(|s| s.eq_ignore_ascii_case("confirmed")) =>
+                    {
+                        true
+                    }
                     _ => hdict
                         .get("is-confirmed")
                         .and_then(plist::Value::as_boolean)
@@ -2311,7 +2466,9 @@ pub fn parse_credential_validation_plist(val: &plist::Value) -> Result<Credentia
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::apns::{der_bit_string, der_integer_biguint, der_null, der_oid, der_sequence, der_tlv};
+    use crate::apns::{
+        der_bit_string, der_integer_biguint, der_null, der_oid, der_sequence, der_tlv,
+    };
     use flate2::read::DeflateDecoder;
     use num_bigint::BigUint;
     use ring::signature::{EcdsaKeyPair, KeyPair as _, ECDSA_P256_SHA256_ASN1_SIGNING};
@@ -2324,13 +2481,11 @@ mod tests {
     impl MockSepSigner {
         fn new() -> Self {
             let rng = ring::rand::SystemRandom::new();
-            let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
-            let key = EcdsaKeyPair::from_pkcs8(
-                &ECDSA_P256_SHA256_ASN1_SIGNING,
-                pkcs8.as_ref(),
-                &rng,
-            )
-            .unwrap();
+            let pkcs8 =
+                EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+            let key =
+                EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
+                    .unwrap();
             Self {
                 key,
                 chain: BaaCertChain {
@@ -2385,22 +2540,19 @@ mod tests {
 
         let digest = ft_signing_digest_components(BAG_KEY_REGISTER, "", body, &token);
         let mut expected_in = Vec::new();
-        for c in [BAG_KEY_REGISTER.as_bytes(), b"".as_slice(), body.as_slice(), token.as_slice()] {
+        for c in [
+            BAG_KEY_REGISTER.as_bytes(),
+            b"".as_slice(),
+            body.as_slice(),
+            token.as_slice(),
+        ] {
             expected_in.extend_from_slice(&(c.len() as u32).to_be_bytes());
             expected_in.extend_from_slice(c);
         }
         assert_eq!(digest, <[u8; 32]>::from(Sha256::digest(&expected_in)));
 
-        let headers = build_baa_headers(
-            &signer,
-            BAG_KEY_REGISTER,
-            "",
-            body,
-            &token,
-            ts_ms,
-            true,
-        )
-        .unwrap();
+        let headers =
+            build_baa_headers(&signer, BAG_KEY_REGISTER, "", body, &token, ts_ms, true).unwrap();
         let map: HashMap<String, String> = headers.into_iter().collect();
 
         assert_eq!(map["absinthe-baa"], "true");
@@ -2455,7 +2607,10 @@ mod tests {
             BAG_KEY_REGISTER.into(),
             plist::Value::String(IDS_REGISTER_URL.into()),
         );
-        inner.insert("bag-expiry-time".into(), plist::Value::Integer(3600i64.into()));
+        inner.insert(
+            "bag-expiry-time".into(),
+            plist::Value::Integer(3600i64.into()),
+        );
         let mut raw_bag = Vec::new();
         plist::to_writer_binary(&mut raw_bag, &plist::Value::Dictionary(inner)).unwrap();
         let sig = key.sign_pkcs1_sha1(&raw_bag);
@@ -2561,10 +2716,16 @@ mod tests {
             .unwrap();
         let val: plist::Value = plist::from_bytes(&xml).unwrap();
         let root = val.as_dictionary().unwrap();
-        let pdd = root.get("private-device-data").unwrap().as_dictionary().unwrap();
+        let pdd = root
+            .get("private-device-data")
+            .unwrap()
+            .as_dictionary()
+            .unwrap();
         for int_key in ["ap", "dt", "gt", "h", "ktf", "ktv", "m", "p", "s", "t", "v"] {
             assert!(
-                pdd.get(int_key).and_then(plist::Value::as_signed_integer).is_some(),
+                pdd.get(int_key)
+                    .and_then(plist::Value::as_signed_integer)
+                    .is_some(),
                 "private-device-data.{int_key} must be integer"
             );
         }
@@ -2574,9 +2735,14 @@ mod tests {
                 "private-device-data.{str_key} must be string"
             );
         }
-        let svc = root["services"].as_array().unwrap()[0].as_dictionary().unwrap();
+        let svc = root["services"].as_array().unwrap()[0]
+            .as_dictionary()
+            .unwrap();
         assert_eq!(svc["service"].as_string(), Some(MADRID_SERVICE));
-        assert_eq!(svc["sub-services"].as_array().unwrap().len(), MADRID_SUB_SERVICES.len());
+        assert_eq!(
+            svc["sub-services"].as_array().unwrap().len(),
+            MADRID_SUB_SERVICES.len()
+        );
     }
 
     #[test]
@@ -2626,16 +2792,25 @@ mod tests {
     #[test]
     fn handles_and_dependent_devices_plist_parsers() {
         let mut h1 = plist::Dictionary::new();
-        h1.insert("uri".into(), plist::Value::String("mailto:alice@example.com".into()));
+        h1.insert(
+            "uri".into(),
+            plist::Value::String("mailto:alice@example.com".into()),
+        );
         h1.insert("status".into(), plist::Value::Integer(5051i64.into()));
         let mut h2 = plist::Dictionary::new();
-        h2.insert("uri".into(), plist::Value::String("tel:+14085550199".into()));
+        h2.insert(
+            "uri".into(),
+            plist::Value::String("tel:+14085550199".into()),
+        );
         h2.insert("status".into(), plist::Value::Integer(5050i64.into()));
         let mut resp = plist::Dictionary::new();
         resp.insert("status".into(), plist::Value::Integer(0i64.into()));
         resp.insert(
             "handles".into(),
-            plist::Value::Array(vec![plist::Value::Dictionary(h1), plist::Value::Dictionary(h2)]),
+            plist::Value::Array(vec![
+                plist::Value::Dictionary(h1),
+                plist::Value::Dictionary(h2),
+            ]),
         );
         let parsed = parse_account_handles_plist(&plist::Value::Dictionary(resp)).unwrap();
         assert_eq!(parsed.confirmed, vec!["mailto:alice@example.com"]);
@@ -2693,7 +2868,11 @@ mod tests {
                 } else {
                     format!(r#"{{"sig_der_b64":"{sig_b64}"}}"#)
                 };
-                let status = if auth_ok { "200 OK" } else { "401 Unauthorized" };
+                let status = if auth_ok {
+                    "200 OK"
+                } else {
+                    "401 Unauthorized"
+                };
                 let reply = format!(
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
                     resp_body.len()
@@ -2705,13 +2884,46 @@ mod tests {
         let signer = RemoteBaaSigner::http(
             format!("http://127.0.0.1:{port}"),
             Some("secret-tok".into()),
-        );
+        )
+        .unwrap();
         let chain = signer.baa_cert_chain().unwrap();
         assert_eq!(chain.leaf_der, expected_leaf);
         assert_eq!(chain.intermediate_der, expected_interm);
         let sig = signer.sign_ecdsa_sha256(b"payload").unwrap();
         assert_eq!(sig, expected_sig);
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn remote_baa_signer_http_allows_loopback_http_and_remote_https() {
+        for url in [
+            "http://127.0.0.1:8787",
+            "http://localhost:8787",
+            "http://[::1]:8787",
+            "https://baa.example.com/sign",
+        ] {
+            let signer = RemoteBaaSigner::http(url, None).unwrap_or_else(|e| {
+                panic!("expected {url} to be accepted: {e}");
+            });
+            match signer.transport {
+                RemoteBaaTransport::Http { base_url, .. } => {
+                    assert_eq!(base_url, url.trim_end_matches('/'));
+                }
+                _ => panic!("expected HTTP transport for {url}"),
+            }
+        }
+    }
+
+    #[test]
+    fn remote_baa_signer_http_rejects_non_loopback_http() {
+        for url in ["http://example.com/sign", "http://10.0.0.5/sign"] {
+            let err = RemoteBaaSigner::http(url, Some("tok".into())).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains("http://") && msg.contains("https://"),
+                "unexpected error for {url}: {msg}"
+            );
+        }
     }
 
     #[test]
