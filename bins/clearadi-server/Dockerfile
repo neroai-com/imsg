@@ -13,6 +13,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && useradd -r -m -d /var/lib/clearadi -s /usr/sbin/nologin clearadi
 COPY --from=builder /src/target/release/clearadi-server /usr/local/bin/clearadi-server
 USER clearadi
+# Non-loopback bind is required for published container ports and therefore
+# requires CLEARADI_TOKEN or CLEARADI_TOKEN_FILE at runtime.
 ENV CLEARADI_BIND=0.0.0.0:6969 \
     CLEARADI_STATE_DIR=/var/lib/clearadi/state
 VOLUME ["/var/lib/clearadi/state"]

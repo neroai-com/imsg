@@ -1280,6 +1280,7 @@ fn cmd_status(dir: &Path) -> Result<()> {
             "none"
         }
     );
+    println!("kt:            library-only; peer keys are not KT-verified (kt_verified=null)");
     Ok(())
 }
 
@@ -1492,6 +1493,79 @@ fn resolve_baa_token(args: &[String]) -> Result<Option<String>> {
         .ok()
         .map(|s| s.trim_end_matches(['\r', '\n']).to_string())
         .filter(|s| !s.is_empty()))
+}
+
+fn reject_tlk_hex_argv(args: &[String]) -> Result<()> {
+    if argv_has_flag(args, "--tlk-hex") {
+        return Err(IMessageError::Crypto(
+            "--tlk-hex is rejected because argv is visible in process listings and shell history; \
+             use IMSG_CKKS_TLK_HEX or --tlk-file <PATH>"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+fn read_private_secret_file(path: &Path, flag_name: &str) -> Result<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(path)
+            .map_err(|e| IMessageError::Auth(format!("stat {flag_name} {}: {e}", path.display())))?
+            .permissions()
+            .mode();
+        if mode & 0o077 != 0 {
+            return Err(IMessageError::Auth(format!(
+                "refusing to read {flag_name} {}: mode {:04o} is group/other-accessible; chmod 0600",
+                path.display(),
+                mode & 0o777
+            )));
+        }
+    }
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| IMessageError::Auth(format!("read {flag_name} {}: {e}", path.display())))?;
+    Ok(raw.trim_end_matches(['\r', '\n']).to_string())
+}
+
+fn resolve_ckks_tlk(args: &[String]) -> Result<Option<String>> {
+    reject_tlk_hex_argv(args)?;
+    if argv_has_flag(args, "--tlk-file") {
+        let Some(path) = flag_value(args, "--tlk-file") else {
+            return Err(IMessageError::Crypto("usage: --tlk-file <PATH>".into()));
+        };
+        let tlk = read_private_secret_file(Path::new(&path), "--tlk-file")?;
+        if tlk.is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some(tlk));
+    }
+    Ok(std::env::var("IMSG_CKKS_TLK_HEX")
+        .ok()
+        .map(|s| s.trim_end_matches(['\r', '\n']).to_string())
+        .filter(|s| !s.is_empty()))
+}
+
+fn redact_push_token_hex(token: &[u8]) -> String {
+    let hex = hex::encode(token);
+    if hex.len() <= 8 {
+        "<redacted>".into()
+    } else {
+        format!("{}…<redacted>", &hex[..8])
+    }
+}
+
+fn kt_inspect_row(target: &imsg::messages::DeviceTarget) -> serde_json::Value {
+    json!({
+        "participant": target.participant,
+        "push_token_hex": redact_push_token_hex(&target.push_token),
+        "has_ngm": target.ngm.is_some(),
+        "has_tetra_pq3": target.tetra.is_some(),
+        "tetra_version": target.tetra.as_ref().map(|x| x.tetra_version),
+        "linked_uris": target.linked_uris,
+        "kt_version": target.capabilities.kt_version,
+        "kt_verified": serde_json::Value::Null,
+        "kt_status": "unverified: Key Transparency is library-only and is not enforced on peer keys",
+    })
 }
 
 fn client_has_valid_session(dir: &Path) -> bool {
@@ -3420,10 +3494,16 @@ fn cmd_anisette(dir: &Path, v3: bool) -> Result<()> {
     }
     obj.insert("X-Apple-I-MD".into(), json!(data.one_time_password));
     obj.insert("X-Apple-I-MD-M".into(), json!(data.machine_id));
-    obj.insert("X-Apple-I-MD-RINFO".into(), json!(data.routing_info_decimal()));
+    obj.insert(
+        "X-Apple-I-MD-RINFO".into(),
+        json!(data.routing_info_decimal()),
+    );
     obj.insert("X-Apple-I-MD-LU".into(), json!(data.local_user_uuid));
     obj.insert("X-Mme-Device-Id".into(), json!(data.device_id));
-    obj.insert("X-MMe-Client-Info".into(), json!(data.client_info_or_default()));
+    obj.insert(
+        "X-MMe-Client-Info".into(),
+        json!(data.client_info_or_default()),
+    );
     obj.insert("X-Apple-I-Client-Time".into(), json!(data.client_time));
     obj.insert("X-Apple-I-TimeZone".into(), json!(data.timezone));
     obj.insert("X-Apple-Locale".into(), json!(data.locale));
@@ -3445,7 +3525,10 @@ fn resolve_icloud_container(name: &str, bundle_override: Option<&str>) -> (Strin
     let (container, default_bundle) = match name.trim().to_ascii_lowercase().as_str() {
         "messages" | "imessage" => ("com.apple.messages.cloud", "com.apple.imagent"),
         "photos" => ("com.apple.photos.cloud", "com.apple.cloudphotod"),
-        "keychain" | "ckks" | "pcs" => ("com.apple.security.keychain", "com.apple.security.cuttlefish"),
+        "keychain" | "ckks" | "pcs" => (
+            "com.apple.security.keychain",
+            "com.apple.security.cuttlefish",
+        ),
         "notes" => ("com.apple.Notes", "com.apple.Notes"),
         "reminders" => ("com.apple.reminders", "com.apple.reminders"),
         "drive" | "clouddocs" | "icloud-drive" => ("com.apple.CloudDocs", "com.apple.cloudd"),
@@ -3518,7 +3601,10 @@ fn cmd_icloud_zones(dir: &Path, container_arg: &str, bundle_override: Option<&st
     let ani_data = ani.get_data()?;
     ck.ck_app_init(&mme_token, &ani_data)?;
     let zones = ck.list_zones(&mut *ani)?;
-    println!("container={container} bundle={bundle_id} zones ({}):", zones.len());
+    println!(
+        "container={container} bundle={bundle_id} zones ({}):",
+        zones.len()
+    );
     for z in zones {
         println!("  - {z}");
     }
@@ -3571,24 +3657,27 @@ fn cmd_icloud_keychain(
                     "zone": zone,
                     "record_count": records.len(),
                     "record_types": type_counts,
-                    "note": "pass --tlk-hex <64-hex> (or IMSG_CKKS_TLK_HEX) to unwrap CKKS keys and decrypt item metadata"
+                    "note": "set IMSG_CKKS_TLK_HEX or pass --tlk-file <0600-path> to unwrap CKKS keys and decrypt item metadata"
                 }))
                 .unwrap()
             );
         } else {
-            println!("zone={zone}: fetched {} encrypted CKKS record(s)", records.len());
+            println!(
+                "zone={zone}: fetched {} encrypted CKKS record(s)",
+                records.len()
+            );
             for (ty, count) in type_counts {
                 println!("  {ty}: {count}");
             }
             println!(
-                "Pass --tlk-hex <64-hex> (or IMSG_CKKS_TLK_HEX) to unwrap the CKKS hierarchy and list decrypted metadata."
+                "Set IMSG_CKKS_TLK_HEX or pass --tlk-file <0600-path> to unwrap the CKKS hierarchy and list decrypted metadata."
             );
         }
         return Ok(());
     };
 
     let tlk_bytes = hex::decode(tlk_raw.trim())
-        .map_err(|e| IMessageError::Crypto(format!("invalid --tlk-hex: {e}")))?;
+        .map_err(|e| IMessageError::Crypto(format!("invalid CKKS TLK hex: {e}")))?;
     if tlk_bytes.len() != 32 && tlk_bytes.len() != 64 {
         return Err(IMessageError::Crypto(format!(
             "CKKS TLK must be 32 or 64 bytes (got {} bytes)",
@@ -3746,21 +3835,16 @@ fn cmd_kt_inspect(dir: &Path, uri: &str) -> Result<()> {
     let targets = bundle
         .messenger
         .query_devices(&[uri.to_string()], &signer)?;
-    let rows: Vec<_> = targets
-        .iter()
-        .map(|t| {
-            json!({
-                "participant": t.participant,
-                "push_token_hex": hex::encode(&t.push_token),
-                "has_ngm": t.ngm.is_some(),
-                "has_tetra_pq3": t.tetra.is_some(),
-                "tetra_version": t.tetra.as_ref().map(|x| x.tetra_version),
-                "linked_uris": t.linked_uris,
-                "kt_version": t.capabilities.kt_version,
-            })
-        })
-        .collect();
-    println!("{}", serde_json::to_string_pretty(&rows).unwrap());
+    let rows: Vec<_> = targets.iter().map(kt_inspect_row).collect();
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "kt_verified": serde_json::Value::Null,
+            "kt_status": "unverified: Key Transparency is library-only and is not enforced on peer keys",
+            "devices": rows,
+        }))
+        .unwrap()
+    );
     Ok(())
 }
 
@@ -3838,10 +3922,9 @@ fn cmd_focus_encode(
         Some(kh) => {
             let kb = hex::decode(kh.trim())
                 .map_err(|e| IMessageError::Crypto(format!("invalid --key-hex: {e}")))?;
-            let key: [u8; 32] = kb
-                .as_slice()
-                .try_into()
-                .map_err(|_| IMessageError::Crypto("StatusKit key must be 32 bytes (64 hex)".into()))?;
+            let key: [u8; 32] = kb.as_slice().try_into().map_err(|_| {
+                IMessageError::Crypto("StatusKit key must be 32 bytes (64 hex)".into())
+            })?;
             statuskit::StatusChannelKey {
                 channel_id: channel_id.to_string(),
                 key,
@@ -3885,7 +3968,11 @@ fn cmd_focus_encode(
 
 /// Extract the first positional argument after `start_idx`, skipping known
 /// `--flag <value>` pairs so options work in any position.
-fn first_positional_after(args: &[String], start_idx: usize, value_flags: &[&str]) -> Option<String> {
+fn first_positional_after(
+    args: &[String],
+    start_idx: usize,
+    value_flags: &[&str],
+) -> Option<String> {
     let mut i = start_idx;
     while i < args.len() {
         let cur = args[i].as_str();
@@ -4002,23 +4089,38 @@ fn print_help(dir: &Path) {
     );
     eprintln!();
     eprintln!("Anisette, iCloud Keychain, Key Transparency & StatusKit:");
-    eprintln!("  anisette [--v3]                    Print fresh local ClearADI Anisette headers as JSON");
-    eprintln!("  icloud services [--json]           List enabled iCloud dataclasses and account policy");
+    eprintln!(
+        "  anisette [--v3]                    Print fresh local ClearADI Anisette headers as JSON"
+    );
+    eprintln!(
+        "  icloud services [--json]           List enabled iCloud dataclasses and account policy"
+    );
     eprintln!("  icloud zones [--container NAME] [--bundle ID]");
     eprintln!("                                     List CloudKit zones (messages|photos|keychain|notes|reminders|drive|<id>)");
-    eprintln!("  icloud keychain [--zone ZONE] [--tlk-hex HEX] [--pcs-only] [--json]");
+    eprintln!("  icloud keychain [--zone ZONE] [--tlk-file PATH] [--pcs-only] [--json]");
     eprintln!("                                     List/decrypt CKKS Keychain metadata & PCS service keys");
+    eprintln!("                                     TLK: IMSG_CKKS_TLK_HEX or --tlk-file (never --tlk-hex)");
     eprintln!("  icloud recovery-key <generate | normalize KEY>");
     eprintln!("                                     Generate or validate a 28-char Apple Recovery Key (offline)");
-    eprintln!("  icloud photos [--deleted]          List iCloud Photos records (alias for `imsg photos`)");
-    eprintln!("  kt inspect <handle>                Inspect peer device Key Transparency & PQ3 metadata");
+    eprintln!(
+        "  icloud photos [--deleted]          List iCloud Photos records (alias for `imsg photos`)"
+    );
+    eprintln!(
+        "  kt inspect <handle>                Inspect peer device KT/PQ3 metadata (KT unverified)"
+    );
     eprintln!("  kt verify-vrf --pubkey HEX (--alpha STR | --alpha-hex HEX) --proof HEX [--suite ell2|tai]");
-    eprintln!("                                     Verify an RFC 9381 Ed25519 ECVRF proof (offline)");
+    eprintln!(
+        "                                     Verify an RFC 9381 Ed25519 ECVRF proof (offline)"
+    );
     eprintln!("  kt gossip-decode <hex|base64>      Decode a KtGossipData wire blob (offline)");
     eprintln!("  focus encode <--available|--dnd> [--mode ID] [--expires SECS] [--channel ID] [--key-hex HEX]");
-    eprintln!("                                     Seal a StatusKit Focus availability update (offline)");
+    eprintln!(
+        "                                     Seal a StatusKit Focus availability update (offline)"
+    );
     eprintln!("  focus decode --channel ID --key-hex HEX <hex|base64>");
-    eprintln!("                                     Decrypt and parse a StatusKit Focus update (offline)");
+    eprintln!(
+        "                                     Decrypt and parse a StatusKit Focus update (offline)"
+    );
 }
 
 fn main() {
@@ -4042,6 +4144,10 @@ fn main() {
         return;
     }
     if let Err(e) = reject_baa_token_argv(&args) {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+    if let Err(e) = reject_tlk_hex_argv(&args) {
         eprintln!("error: {e}");
         std::process::exit(1);
     }
@@ -4494,8 +4600,13 @@ fn main() {
             Some("keychain") => {
                 let zone = flag_value(&args, "--zone")
                     .unwrap_or_else(|| "ProtectedCloudStorage".to_string());
-                let tlk = flag_value(&args, "--tlk-hex")
-                    .or_else(|| std::env::var("IMSG_CKKS_TLK_HEX").ok());
+                let tlk = match resolve_ckks_tlk(&args) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        std::process::exit(1);
+                    }
+                };
                 let pcs_only = args.iter().any(|a| a == "--pcs-only");
                 let as_json = args.iter().any(|a| a == "--json");
                 cmd_icloud_keychain(&dir, &zone, tlk.as_deref(), pcs_only, as_json).map(|_| 0)
@@ -4955,14 +5066,32 @@ mod tests {
 
     #[test]
     fn first_positional_after_accepts_flags_before_or_after_blob() {
-        let a: Vec<String> = ["imsg", "focus", "decode", "--channel", "CH1", "--key-hex", "AA", "BLOB"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        let b: Vec<String> = ["imsg", "focus", "decode", "BLOB", "--channel", "CH1", "--key-hex", "AA"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
+        let a: Vec<String> = [
+            "imsg",
+            "focus",
+            "decode",
+            "--channel",
+            "CH1",
+            "--key-hex",
+            "AA",
+            "BLOB",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let b: Vec<String> = [
+            "imsg",
+            "focus",
+            "decode",
+            "BLOB",
+            "--channel",
+            "CH1",
+            "--key-hex",
+            "AA",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
         assert_eq!(
             first_positional_after(&a, 3, &["--channel", "--key-hex"]).as_deref(),
             Some("BLOB")
@@ -4971,5 +5100,87 @@ mod tests {
             first_positional_after(&b, 3, &["--channel", "--key-hex"]).as_deref(),
             Some("BLOB")
         );
+    }
+
+    #[test]
+    fn tlk_hex_argv_is_rejected() {
+        let args = vec![
+            "imsg".into(),
+            "icloud".into(),
+            "keychain".into(),
+            "--tlk-hex".into(),
+            "aa".repeat(32),
+        ];
+        let err = resolve_ckks_tlk(&args).unwrap_err().to_string();
+        assert!(err.contains("--tlk-hex"), "{err}");
+        assert!(err.contains("IMSG_CKKS_TLK_HEX"), "{err}");
+        assert!(err.contains("--tlk-file"), "{err}");
+    }
+
+    #[test]
+    fn tlk_file_reads_0600_and_trims_newlines() {
+        let dir = temp_cli_dir("imsg-tlk-ok");
+        let path = dir.join("tlk");
+        std::fs::write(&path, b"abcd\r\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let args = vec![
+            "imsg".into(),
+            "icloud".into(),
+            "keychain".into(),
+            "--tlk-file".into(),
+            path.to_string_lossy().into_owned(),
+        ];
+        let tlk = resolve_ckks_tlk(&args).unwrap();
+        assert_eq!(tlk.as_deref(), Some("abcd"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tlk_file_refuses_0644() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = temp_cli_dir("imsg-tlk-perm");
+        let path = dir.join("tlk");
+        std::fs::write(&path, b"abcd\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = read_private_secret_file(&path, "--tlk-file")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("0600") || err.contains("group/other"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kt_inspect_redacts_push_token_and_stays_unverified() {
+        let target = imsg::messages::DeviceTarget {
+            participant: "mailto:peer@example.com".into(),
+            push_token: vec![0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99],
+            session_token: vec![],
+            identity: imsg::messages::IdsPublicIdentity {
+                ec_public: vec![0x04; 65],
+                rsa_public_der: vec![0x30; 8],
+            },
+            ngm: None,
+            tetra: None,
+            capabilities: imsg::messages::PeerCapabilities {
+                kt_version: Some(5),
+                ..Default::default()
+            },
+            linked_uris: vec![],
+        };
+        let row = kt_inspect_row(&target);
+        let token = row["push_token_hex"].as_str().unwrap();
+        assert!(token.starts_with("11223344"), "{token}");
+        assert!(token.contains("<redacted>"), "{token}");
+        assert!(!token.contains("5566778899"), "{token}");
+        assert!(row["kt_verified"].is_null());
+        let status = row["kt_status"].as_str().unwrap();
+        assert!(status.contains("unverified"), "{status}");
+        assert!(!status.to_ascii_lowercase().contains("verified: true"));
+        assert_eq!(redact_push_token_hex(&[0xaa, 0xbb]), "<redacted>");
     }
 }

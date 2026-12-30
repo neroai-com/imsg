@@ -47,7 +47,8 @@ cargo build --release --locked -p clearadi-server --bin clearadi-server
 # Auto-provision on first startup and listen on 127.0.0.1:6969
 ./target/release/clearadi-server serve
 
-# Require Bearer token authentication on non-loopback interfaces
+# Non-loopback binds refuse to start without a Bearer token
+# Token: CLEARADI_TOKEN or 0600 CLEARADI_TOKEN_FILE / --token-file (never --token)
 CLEARADI_TOKEN="$(openssl rand -hex 24)" \
   ./target/release/clearadi-server serve --bind 0.0.0.0:6969
 ```
@@ -67,6 +68,7 @@ CLEARADI_TOKEN="$(openssl rand -hex 24)" \
 docker build -f bins/clearadi-server/Dockerfile -t clearadi-server:latest .
 docker run -d --name clearadi-server \
   -p 127.0.0.1:6969:6969 \
+  -e CLEARADI_TOKEN="$(openssl rand -hex 24)" \
   -v clearadi-state:/var/lib/clearadi/state \
   clearadi-server:latest
 ```

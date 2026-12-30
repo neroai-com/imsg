@@ -2,6 +2,17 @@
 
 All notable changes to `imsg` are documented in this file.
 
+## [Unreleased]
+
+### Security
+
+- Gate 2 hardening carried onto the v0.2.0 workspace: loopback-only `http://` BAA signer URLs, BAA tokens kept off argv, `0600` writes for `sync_token` / `push_token.bin`, `open_private_append` refusing group/other-readable files, `StateDirLock`, persisted `attempt_ledger.json` login/register circuit breakers, and `permissions: contents: read` on CI.
+- `clearadi-server` binds `127.0.0.1` by default; non-loopback binds refuse to start without a Bearer token from `CLEARADI_TOKEN` or a `0600` token file. `--token` on argv is rejected. Token comparison is constant-time.
+- `imsg icloud keychain --tlk-hex` is rejected; the CKKS TLK is accepted only from `IMSG_CKKS_TLK_HEX` or a `0600` `--tlk-file`.
+- `imsg kt inspect` redacts `push_token_hex` and reports `"kt_verified": null`. Docs and `imsg status` state that Key Transparency is library-only and is not enforced on peer keys.
+- `deploy/com.ehmo.imsg.plist` writes logs to `~/Library/Logs/imsg/` (`0700`) instead of `/tmp`.
+- `worker/` requires `API_TOKEN` (fail closed when unset), compares Bearer tokens in constant time, and leaves only `/healthz` unauthenticated with a body of `{"ok":true}`.
+
 ## [0.2.0] - 2026-12-28
 
 ### Added

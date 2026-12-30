@@ -33,6 +33,6 @@ NODE_EXTRA_CA_CERTS=src/adi_apple_root.pem node -e '
 
 ## Cloudflare Workers Note
 
-Set an `API_TOKEN` secret (`wrangler secret put API_TOKEN`) before exposing any edge endpoint.
+`API_TOKEN` is mandatory. The worker fails closed when the secret is unset: every route except `GET|HEAD /healthz` returns `401`. `/healthz` returns only `{"ok":true}` and does not report provisioning state. Set the secret with `wrangler secret put API_TOKEN` before exposing any edge endpoint. Token comparison is constant-time.
 
 > **TLS Root CA Requirement:** `gsa.apple.com` uses Apple's private Root CA (`src/adi_apple_root.pem`). Standard Cloudflare Workers outbound `fetch()` uses the public WebPKI trust store and may reject Apple's private root unless proxied or routed over a custom TLS socket. For a turnkey self-hosted HTTP server that pins Apple's Root CA natively out of the box, use [`bins/clearadi-server`](../bins/clearadi-server/).
