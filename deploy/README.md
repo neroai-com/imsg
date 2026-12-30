@@ -27,7 +27,7 @@ docker run -d --name imsg-listen --restart unless-stopped \
 
 ## Standalone `clearadi-server` Container
 
-See [`bins/clearadi-server/Dockerfile`](../bins/clearadi-server/Dockerfile) and [`bins/clearadi-server/README.md`](../bins/clearadi-server/README.md) for a dedicated Anisette v1/v3 server container with `/healthz` healthchecks. The container binds `0.0.0.0` so published ports work, and therefore refuses to start unless `CLEARADI_TOKEN` or `CLEARADI_TOKEN_FILE` is set.
+See [`bins/clearadi-server/Dockerfile`](../bins/clearadi-server/Dockerfile) and [`bins/clearadi-server/README.md`](../bins/clearadi-server/README.md) for a dedicated Anisette v1/v3 server container with `/healthz` healthchecks. The image defaults to `CLEARADI_BIND=127.0.0.1:6969`. A non-loopback bind refuses to start unless `CLEARADI_TOKEN` or a `0600` `CLEARADI_TOKEN_FILE` is set.
 
 ## macOS launchd logs
 

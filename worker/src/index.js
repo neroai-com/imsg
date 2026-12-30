@@ -8,10 +8,12 @@
 //
 // `API_TOKEN` is mandatory. Requests fail closed when it is unset.
 // Only `/healthz` is unauthenticated, and it returns `{"ok":true}` with no other fields.
+// Non-loopback requests must be HTTPS. Cloudflare terminates TLS at the edge;
+// this handler still refuses plain-HTTP requests whose host is not loopback.
 
 import wasmModule from '../pkg/apple_adi_bg.wasm';
 import { AdiClient } from './adi.js';
-import { healthzResponse, isAuthorized } from './auth.js';
+import { healthzResponse, isAuthorized, tlsOrLoopbackAllowed, tlsRequiredResponse } from './auth.js';
 
 let client = null;
 let clientPromise = null;
@@ -40,6 +42,10 @@ async function getClient() {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+
+    if (!tlsOrLoopbackAllowed(request)) {
+      return tlsRequiredResponse();
+    }
 
     if (url.pathname === '/healthz') {
       return healthzResponse(request);

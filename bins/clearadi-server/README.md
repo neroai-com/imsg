@@ -35,8 +35,17 @@ Build from the repository root:
 
 ```bash
 docker build -f bins/clearadi-server/Dockerfile -t clearadi-server:latest .
+# Default bind is 127.0.0.1 inside the container. Host access needs --network host,
+# or an explicit non-loopback bind plus a token:
+docker run -d --name clearadi-server \
+  --network host \
+  -v clearadi-state:/var/lib/clearadi/state \
+  clearadi-server:latest
+
+# Published ports require a non-loopback bind and a token; the server refuses to start otherwise:
 docker run -d --name clearadi-server \
   -p 127.0.0.1:6969:6969 \
+  -e CLEARADI_BIND=0.0.0.0:6969 \
   -e CLEARADI_TOKEN="$(openssl rand -hex 24)" \
   -v clearadi-state:/var/lib/clearadi/state \
   clearadi-server:latest

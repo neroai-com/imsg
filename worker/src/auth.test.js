@@ -1,6 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { configuredToken, ctEq, healthzResponse, isAuthorized } from './auth.js';
+import {
+  configuredToken,
+  ctEq,
+  healthzResponse,
+  isAuthorized,
+  tlsOrLoopbackAllowed,
+} from './auth.js';
 
 function req(headers = {}, method = 'GET') {
   return {
@@ -31,6 +37,15 @@ test('constant-time compare rejects length and content mismatches', () => {
   assert.equal(ctEq('abc', 'abc'), true);
   assert.equal(ctEq('abc', 'abd'), false);
   assert.equal(ctEq('abc', 'ab'), false);
+});
+
+test('plain HTTP is allowed only on loopback', () => {
+  assert.equal(tlsOrLoopbackAllowed({ url: 'https://anisette.example/healthz' }), true);
+  assert.equal(tlsOrLoopbackAllowed({ url: 'http://127.0.0.1:8787/healthz' }), true);
+  assert.equal(tlsOrLoopbackAllowed({ url: 'http://localhost:8787/v3/get_headers' }), true);
+  assert.equal(tlsOrLoopbackAllowed({ url: 'http://[::1]:8787/' }), true);
+  assert.equal(tlsOrLoopbackAllowed({ url: 'http://anisette.example/healthz' }), false);
+  assert.equal(tlsOrLoopbackAllowed({ url: 'http://192.168.1.10:8787/' }), false);
 });
 
 test('health check leaks nothing beyond ok', async () => {
