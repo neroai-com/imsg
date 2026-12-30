@@ -34,8 +34,8 @@
 
 use wasm_bindgen::prelude::*;
 
-use crate::adi_provision_direct::{
-    self, CpimRandom, ProvisionedData,
+use crate::provision::{
+    self as adi_provision_direct, CpimRandom, ProvisionedData,
 };
 
 #[wasm_bindgen]
@@ -106,6 +106,11 @@ impl AdiSession {
         ptm: &[u8],
         tk: &[u8],
     ) -> Result<Vec<u8>, JsError> {
+        if self.ctx.is_empty() {
+            return Err(JsError::new(
+                "provisioning_start must be called before provisioning_end",
+            ));
+        }
         let parts = adi_provision_direct::parse_ptm(ptm)
             .ok_or_else(|| JsError::new("invalid ptm framing"))?;
         let tk16: &[u8; 16] = tk
@@ -125,7 +130,9 @@ impl AdiSession {
             &self.random.draw3,
         )
         .ok_or_else(|| JsError::new("PTM gate validation failed"))?;
-        let mut out = (pd.metadata.len() as u16).to_le_bytes().to_vec();
+        let meta_len = u16::try_from(pd.metadata.len())
+            .map_err(|_| JsError::new("provisioned metadata exceeds 65535 bytes"))?;
+        let mut out = meta_len.to_le_bytes().to_vec();
         out.extend_from_slice(&pd.metadata);
         out.extend_from_slice(&pd.client_secret);
         out.extend_from_slice(&pd.mid);
@@ -180,13 +187,15 @@ impl OtpSession {
 
     /// ADIOTPRequest -> [otp_len u16 LE || otp || mid_len u16 LE || mid].
     pub fn otp_request(&mut self) -> Result<Vec<u8>, JsError> {
-        let otp = crate::adi_otp_direct::anisette_otp(
+        let otp = crate::otp::anisette_otp(
             1,
             &self.metadata,
             &self.client_secret,
             self.time_secs,
         );
-        let mut out = (otp.len() as u16).to_le_bytes().to_vec();
+        let otp_len = u16::try_from(otp.len())
+            .map_err(|_| JsError::new("OTP length exceeds 65535 bytes"))?;
+        let mut out = otp_len.to_le_bytes().to_vec();
         out.extend_from_slice(&otp);
         out.extend_from_slice(&(self.mid.len() as u16).to_le_bytes());
         out.extend_from_slice(&self.mid);

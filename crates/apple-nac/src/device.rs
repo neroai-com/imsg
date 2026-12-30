@@ -38,7 +38,7 @@ impl DeviceProperties {
 pub fn golden_device_properties() -> DeviceProperties {
     use base64::Engine;
     let fixture: serde_json::Value =
-        serde_json::from_str(include_str!("../../tests/fixtures/nac/fixture.json")).unwrap();
+        serde_json::from_str(include_str!("../tests/fixtures/nac/fixture.json")).unwrap();
     let mut device = DeviceProperties::new();
     let dp = &fixture["device_props"];
     device.root_disk_uuid = dp["root_disk_uuid"].as_str().unwrap().as_bytes().to_vec();

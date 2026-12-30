@@ -5,12 +5,12 @@
 //! The tables and algorithms are differential-tested against Apple's live
 //! `initializeValidation` endpoint.
 
-use crate::error::{IMessageError, Result};
+use crate::{NacError, Result};
 use hmac::{Hmac, Mac};
 use num_bigint::BigUint;
 use sha1::Sha1;
 
-const TABLES: &[u8] = include_bytes!("nacclean/nac_init_tables.bin");
+const TABLES: &[u8] = include_bytes!("../assets/nac_init_tables.bin");
 const REQUEST_HEADER: &[u8; 10] = b"\x01\x08\x4b\x2c\x91\x48\x1d\x9b\x7d\xa0";
 const WHITEN: [usize; 16] = [12, 13, 14, 15, 10, 9, 11, 7, 3, 2, 5, 6, 0, 1, 8, 4];
 const ROUND_IN: [usize; 16] = [12, 3, 10, 4, 15, 8, 5, 2, 14, 7, 1, 9, 0, 6, 13, 11];
@@ -25,8 +25,8 @@ const DEC_ROUND: [usize; 32] = [
     1, 12, 0, 3, 2, 9, 3, 6,
 ];
 
-fn direct_err(message: impl Into<String>) -> IMessageError {
-    IMessageError::Crypto(format!("direct NAC: {}", message.into()))
+fn direct_err(message: impl Into<String>) -> NacError {
+    NacError::Crypto(format!("direct NAC: {}", message.into()))
 }
 
 fn table(offset: usize) -> &'static [u8] {
@@ -199,7 +199,7 @@ pub fn final_cert_der(blob: &[u8]) -> Result<&[u8]> {
 }
 
 /// Embedded Apple Root CA (same pin as adi_provision.rs / nac.rs).
-const APPLE_ROOT_PEM: &str = include_str!("adi_apple_root.pem");
+const APPLE_ROOT_PEM: &str = include_str!("../assets/apple_root.pem");
 
 /// The parsed pieces of one X.509 certificate the chain check needs.
 struct ParsedCert<'a> {
@@ -541,7 +541,7 @@ pub fn build_request(validation_blob: &[u8], secrets: &NacRequestSecrets) -> Res
     let mut plain = Vec::with_capacity(36);
     plain.extend_from_slice(&secrets.outer_key);
     plain.extend_from_slice(&secrets.hmac_key);
-    let encoded = crate::messages::oaep_sha1_encode(&plain, &secrets.oaep_seed, 256)?;
+    let encoded = crate::oaep::oaep_sha1_encode(&plain, &secrets.oaep_seed, 256)?;
     let wrapped = BigUint::from_bytes_be(&encoded).modpow(&exponent, &modulus).to_bytes_be();
     if wrapped.len() > 256 {
         return Err(direct_err("RSA request wrapping overflow"));
@@ -627,11 +627,11 @@ pub struct NacHardwareConfig {
 }
 
 impl NacHardwareConfig {
-    pub fn from_device(device: &crate::nacclean::DeviceProperties, os_build: &[u8]) -> Result<Self> {
-        fn required<'a>(device: &'a crate::nacclean::DeviceProperties, key: &str) -> Result<&'a [u8]> {
+    pub fn from_device(device: &crate::device::DeviceProperties, os_build: &[u8]) -> Result<Self> {
+        fn required<'a>(device: &'a crate::device::DeviceProperties, key: &str) -> Result<&'a [u8]> {
             device.iokit.get(key).map(Vec::as_slice).ok_or_else(|| direct_err(format!("missing hardware key {key}")))
         }
-        fn text(device: &crate::nacclean::DeviceProperties, key: &str) -> Result<Vec<u8>> {
+        fn text(device: &crate::device::DeviceProperties, key: &str) -> Result<Vec<u8>> {
             Ok(required(device, key)?.iter().copied().filter(|byte| *byte != 0).collect())
         }
         Ok(Self {
@@ -707,7 +707,7 @@ impl NacHardwareConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sha1::Digest;
+    use sha2::Digest;
 
     #[test]
     fn genuine_cert_chain_verifies_and_tamper_fails() {
@@ -791,7 +791,7 @@ mod tests {
             include_str!("../tests/fixtures/nac/fixture.json"),
         )
         .unwrap();
-        let mut device = crate::nacclean::DeviceProperties::new();
+        let mut device = crate::device::DeviceProperties::new();
         device.root_disk_uuid = fixture["device_props"]["root_disk_uuid"]
             .as_str()
             .unwrap()
@@ -821,7 +821,7 @@ mod tests {
 
     #[test]
     fn hardware_lengths_and_encrypted_keys_are_preserved() {
-        let mut device = crate::nacclean::DeviceProperties::new();
+        let mut device = crate::device::DeviceProperties::new();
         device.root_disk_uuid = b"R".to_vec();
         for (key, value) in [
             ("product-name", b"X\0".as_slice()),
@@ -882,11 +882,11 @@ mod tests {
         for length in [1usize, 250, 0x17c] {
             let session = vec![0x3C; length];
             let pad = vec![0xC3; 0x17c - length];
-            let vd = crate::nac_sign_direct::mint(&cert, &session, &pad, &rand, &body).unwrap();
+            let vd = crate::sign::mint(&cert, &session, &pad, &rand, &body).unwrap();
             assert_eq!(vd.len(), 517);
             assert_eq!(vd[0], 2);
             assert_eq!(&vd[1..17], &rand);
-            assert_eq!(vd, crate::nac_sign_direct::mint(&cert, &session, &pad, &rand, &body).unwrap());
+            assert_eq!(vd, crate::sign::mint(&cert, &session, &pad, &rand, &body).unwrap());
         }
     }
 }

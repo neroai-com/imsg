@@ -2,8 +2,8 @@
 
 pub(crate) const TABLES_BASE: usize = 0x24dcc0;
 pub(crate) const CONSTS_BASE: usize = 0x1a0800;
-pub(crate) const TABLES: &[u8] = include_bytes!("nacclean/clearadi_tables.bin");
-pub(crate) const CONSTS: &[u8] = include_bytes!("nacclean/clearadi_consts.bin");
+pub(crate) const TABLES: &[u8] = include_bytes!("../assets/clearadi_tables.bin");
+pub(crate) const CONSTS: &[u8] = include_bytes!("../assets/clearadi_consts.bin");
 
 pub(crate) fn u32le(bytes: &[u8], offset: usize) -> i32 {
     i32::from_le_bytes(bytes[offset..offset + 4].try_into().expect("u32 input"))

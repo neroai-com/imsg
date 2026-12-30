@@ -8,7 +8,7 @@
 | **Endpoints** | `http://static.ess.apple.com/identity/validation/cert-1.0.plist`<br/>`https://identity.ess.apple.com/WebObjects/TDIdentityService.woa/wa/initializeValidation` |
 | **Outputs** | v5 validation data (517 B / 692 b64) or v7 validation data (597 B / 796 b64) |
 | **Hardware Required** | No (100% pure software) |
-| **Rust Modules** | `src/nac.rs`, `src/nac_direct.rs`, `src/nac_sign_direct.rs`, `src/nac_v7.rs` |
+| **Rust Modules** | `crates/apple-nac/` (`imsg::nac_direct`, `imsg::nac_sign_direct`, `imsg::nac_v7`), `src/nac.rs` |
 
 Network Access Credential (NAC), also called Absinthe, is Apple's software DRM attestation stamp. It gates both `X-Mme-Nas-Qualify` (MME delegate login) and `validation-data` (`id-register`).
 
@@ -98,7 +98,7 @@ Parse the XML plist and read `cert` (~2385 bytes, concatenated DER). From the se
 1. Draw 5 random `u32` words (20 bytes) from a CSPRNG.
 2. Assemble the 256-byte plaintext block with leading `0x00` byte.
 3. Compute `rsa_ct = pow(plaintext, 65537, N)` (256 bytes, big-endian).
-4. Append the 72-byte authenticated trailer (`src/nac_direct.rs` + `nac_p_prog.bin`).
+4. Append the 72-byte authenticated trailer (`crates/apple-nac/src/direct.rs` + `crates/apple-nac/assets/nac_p_prog.bin`).
 
 | Offset | Length | Field |
 | ---: | ---: | --- |
@@ -136,7 +136,7 @@ Extract server tail fields from the 698-byte `session-info` response:
 
 ### Step 4: Sign Validation Data (`NACSign`)
 
-Collect the plaintext IOKit hardware properties alongside the five obfuscated encrypted IOKit keys (`src/nac_direct.rs::NacHardwareConfig`):
+Collect the plaintext IOKit hardware properties alongside the five obfuscated encrypted IOKit keys (`crates/apple-nac/src/direct.rs::NacHardwareConfig`):
 
 | Obfuscated Key | Plaintext IOKit / NVRAM Property | Meaning |
 | --- | --- | --- |
@@ -162,7 +162,7 @@ Used by `id-register` (`validation-data`) and legacy MME v1:
 
 #### Native v7 Layout (597 Bytes / 796 Base64 Chars)
 
-Used by MME v2 (`POST /setup/signin/v2/login`, emitted by `AKAbsintheSigner` and parsed strictly in `src/nac_v7.rs`):
+Used by MME v2 (`POST /setup/signin/v2/login`, emitted by `AKAbsintheSigner` and parsed strictly in `crates/apple-nac/src/v7.rs`):
 
 | Section | Offset | Length | Field |
 | --- | ---: | ---: | --- |
@@ -201,9 +201,9 @@ inner_v7 = pad16_zero(
 | Module | Key Items |
 | --- | --- |
 | `src/nac.rs` | `NacProvider`, `PureRustNacProvider` (`generate_validation_data`, `generate_validation_data_v7`) |
-| `src/nac_direct.rs` | Direct X.509 RSA-2048 parser and 338-byte request builder |
-| `src/nac_sign_direct.rs` | Direct v5 (517 B) and v7 (597 B) cipher signer |
-| `src/nac_v7.rs` | Strict v7 binary parser and `build_validation_v7` |
+| `crates/apple-nac/src/direct.rs` | Direct X.509 RSA-2048 parser and 338-byte request builder (`imsg::nac_direct`) |
+| `crates/apple-nac/src/sign.rs` | Direct v5 (517 B) and v7 (597 B) cipher signer (`imsg::nac_sign_direct`) |
+| `crates/apple-nac/src/v7.rs` | Strict v7 binary parser and `build_validation_v7` (`imsg::nac_v7`) |
 
 ## Verification Checklist
 

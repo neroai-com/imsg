@@ -1,0 +1,33 @@
+[package]
+name = "apple-adi"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Pure-Rust and WebAssembly ClearADI Anisette provisioning and OTP generation (zero Apple binaries)"
+repository = "https://github.com/ehmo/imsg"
+license = "Apache-2.0"
+keywords = ["apple", "anisette", "adi", "clearadi", "wasm"]
+categories = ["cryptography", "wasm"]
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+rand = "0.8"
+sha2 = "0.10"
+thiserror = "1"
+zeroize = { version = "1", features = ["derive"] }
+wasm-bindgen = { version = "0.2", optional = true }
+
+[dev-dependencies]
+base64 = "0.22"
+hex = "0.4"
+serde_json = "1"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.2", features = ["js"] }
+getrandom04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
+
+[features]
+default = []
+wasm = ["dep:wasm-bindgen"]

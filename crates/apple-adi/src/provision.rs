@@ -1,6 +1,6 @@
 //! Direct ClearADI provisioning: spim/session setup, cpim encryption, and PTM decrypt.
 
-use crate::adi_tables::{byte_of, byte_table, consts16, put_u32le, u32le, word_table};
+use crate::tables::{byte_of, byte_table, consts16, put_u32le, u32le, word_table};
 use sha2::{Digest, Sha256};
 
 fn words(bytes: &[u8]) -> [i32; 4] {
@@ -621,9 +621,9 @@ fn key_buf(values: &[i32; 10]) -> [u8; 48] {
 }
 
 /// Decrypt a PTM payload with the session key and embedded seed.
-pub fn decrypt_ptm(key: &[u8; 16], data: &[u8], seed: &[u8; 16]) -> crate::error::Result<Vec<u8>> {
+pub fn decrypt_ptm(key: &[u8; 16], data: &[u8], seed: &[u8; 16]) -> crate::Result<Vec<u8>> {
     if data.is_empty() || data.len() % 16 != 0 {
-        return Err(crate::error::IMessageError::Crypto(
+        return Err(crate::AdiError::Crypto(
             "ptm payload empty or not block-aligned".into(),
         ));
     }
@@ -739,9 +739,9 @@ pub fn build_cpim(
     gsa_arg: i64,
     now_seconds: i64,
     random: &CpimRandom,
-) -> crate::error::Result<Vec<u8>> {
+) -> crate::Result<Vec<u8>> {
     if spim_trailing.len() < 76 {
-        return Err(crate::error::IMessageError::Crypto(format!(
+        return Err(crate::AdiError::Crypto(format!(
             "spim trailing {} bytes, need at least 76",
             spim_trailing.len()
         )));

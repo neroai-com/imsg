@@ -2,6 +2,39 @@
 
 All notable changes to `imsg` are documented in this file.
 
+## [0.2.0] - 2026-12-28
+
+### Added
+
+- **Modular Cargo workspace (`crates/apple-adi`, `crates/apple-nac`, `bins/clearadi-server`):**
+  - Extracted `apple-adi` (Apache-2.0): standalone pure-Rust and WebAssembly (`--features wasm`) ClearADI provisioning and OTP crate with zero Apple binaries.
+  - Extracted `apple-nac` (Apache-2.0): standalone pure-Rust NAC/Absinthe v5 (517 B) and v7 (597 B) crate with self-contained RFC 8017 OAEP-SHA1.
+  - Preserved 100% backwards-compatible module re-exports at the root `imsg` crate (`imsg::adi_*`, `imsg::nac_*`, `imsg::wasm_api`, `imsg::nacclean`).
+- **Standalone `clearadi-server` binary & Docker image (`bins/clearadi-server/`):**
+  - Drop-in pure-Rust Anisette v1 (`GET /`, `GET /anisette`) and Anisette v3 (`GET`/`POST /v3/get_headers`) HTTP server with zero `.so` files, zero APK downloads, atomic `0600` state persistence, optional constant-time Bearer token auth, `/healthz` health check, and multi-stage `Dockerfile`.
+- **WebAssembly JS worker harness (`worker/`):**
+  - Added `worker/src/adi.js`, `worker/src/index.js`, `worker/wrangler.toml`, and `worker/README.md` wired to `crates/apple-adi` (`--features wasm`), supporting `/healthz`, `/`, `/anisette`, `/v3/get_headers`, and optional Bearer auth.
+- **Expanded `imsg` CLI exposing hidden protocol subsystems:**
+  - `imsg anisette [--v3]`: emit fresh local ClearADI Anisette headers JSON without network calls.
+  - `imsg icloud services [--json]`: enumerate all enabled iCloud dataclasses and account policy (`iCDPEnabled`, `pcsDeleted`, `escrow_proxy_url`).
+  - `imsg icloud zones [--container NAME] [--bundle ID]`: inspect CloudKit zones across `messages`, `photos`, `keychain`, `notes`, `reminders`, `drive`, `safari`, `backup`, or any custom container ID.
+  - `imsg icloud keychain [--zone ZONE] [--tlk-hex HEX] [--pcs-only] [--json]`: query CKKS Keychain records, unwrap the CKKS key hierarchy, and list decrypted item metadata or PCS service keys.
+  - `imsg icloud recovery-key <generate | normalize KEY>`: offline 28-character Apple Account Recovery Key generation and validation.
+  - `imsg kt <inspect <handle> | verify-vrf ... | gossip-decode <blob>>`: Key Transparency peer inspection, offline RFC 9381 Ed25519 ECVRF (`ELL2`/`TAI`) verification, and `KtGossipData` decoding.
+  - `imsg focus <encode | decode>`: offline StatusKit Focus availability AEAD sealing and decryption.
+- **Headless deployment bundle, examples, Homebrew formulae, and 4-platform releases:**
+  - Added `deploy/` (`Dockerfile`, hardened `systemd` unit `imsg-listen.service`, macOS `launchd` plist `com.ehmo.imsg.plist`, `deploy/README.md`).
+  - Added runnable Rust examples: `examples/anisette_only.rs`, `examples/icloud_crypto_demo.rs`, and `examples/listen_bot.rs`.
+  - Added `Formula/clearadi-server.rb` and updated `Formula/imsg.rb` to install both `imsg` and `clearadi-server`.
+  - Expanded `.github/workflows/release.yml` to build `macos-arm64`, `macos-x86_64`, `linux-x86_64`, and `linux-arm64` archives for both `imsg` and `clearadi-server`.
+  - Added `tests/protocol_coverage.rs` expanding offline integration coverage across APNs/RSA/Albert, IDS CSR/register, CloudKit/PCS protobuf wire tags, KT ECVRF/Merkle/Gossip, SenderKey, StatusKit, and Octagon Cuttlefish.
+  - Added cookbook chapters [15](docs/15-workspace-crates-and-clearadi-server.md) and [16](docs/16-icloud-keychain-kt-and-daemon-deployment.md).
+
+### Changed
+
+- Surfaced GrandSlam `au=` (auth challenge) and `ed=` (extended description) fields in `grandslam::format_gsa_status_detail` for clearer diagnostic errors.
+- Removed stray empty directory `a/b` from the repository root.
+
 ## [0.1.1] - 2026-12-23
 
 ### Security
