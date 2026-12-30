@@ -6,7 +6,7 @@
 //! as a reusable credential. The attestation's signed coverage and identifier
 //! derivation are not established here.
 
-use crate::error::{IMessageError, Result};
+use crate::{NacError, Result};
 
 const OUTER_VERSION: u8 = 2;
 const INNER_VERSION: u8 = 7;
@@ -43,8 +43,8 @@ pub struct ValidationV7<'a> {
     pub attestation: V7Attestation<'a>,
 }
 
-fn error(message: &str) -> IMessageError {
-    IMessageError::Crypto(format!("bad NAC v7 validation data: {message}"))
+fn error(message: &str) -> NacError {
+    NacError::Crypto(format!("bad NAC v7 validation data: {message}"))
 }
 
 fn take<'a>(data: &'a [u8], offset: &mut usize, len: usize) -> Result<&'a [u8]> {

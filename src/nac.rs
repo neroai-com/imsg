@@ -194,7 +194,7 @@ impl PureRustNacProvider {
         let (session, pad) = self.resolve_hardware_signing_material()?;
         let mut rand16 = [0u8; 16];
         rand::rngs::OsRng.fill_bytes(&mut rand16);
-        mint(cert79, &session, &pad, &rand16, body576)
+        Ok(mint(cert79, &session, &pad, &rand16, body576)?)
     }
 
     /// Mint raw v7 validation data (597 bytes for 79-byte `client_info`) from

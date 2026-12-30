@@ -8,7 +8,7 @@
 | **Endpoint** | `https://gsa.apple.com/grandslam/GsService2/lookup` (bag) |
 | **Outputs** | `X-Apple-I-MD` (OTP), `X-Apple-I-MD-M` (60 B MID), `X-Apple-I-MD-RINFO` |
 | **Hardware Required** | No (100% pure software via ClearADI) |
-| **Rust Modules** | `src/adi_provision.rs`, `src/adi_provision_direct.rs`, `src/adi_otp_direct.rs`, `src/anisette.rs` |
+| **Rust Modules** | `crates/apple-adi/` (`imsg::adi_provision_direct`, `imsg::adi_otp_direct`), `src/adi_provision.rs`, `src/anisette.rs` |
 
 Apple requires Anisette headers on every GrandSlam, MME, and CloudKit request to bind requests to a provisioned machine identity.
 
@@ -71,7 +71,7 @@ Two obfuscated core functions in `libCoreADI.so` perform ~85% of provisioning wo
 
 `libCoreADI.so` imports no external crypto library. Its entire external boundary consists of `arc4random`, `gettimeofday`, and file descriptor I/O for `adi.pb`.
 
-ClearADI (`src/adi_provision_direct.rs` and `src/adi_otp_direct.rs`) implements this state machine directly in pure Rust using compact constant tables (`clearadi_tables.bin`, `clearadi_consts.bin`) with no `.so` files and no CPU emulator.
+ClearADI (`crates/apple-adi/src/provision.rs` and `crates/apple-adi/src/otp.rs`, re-exported as `imsg::adi_provision_direct` and `imsg::adi_otp_direct`) implements this state machine directly in pure Rust using compact constant tables (`crates/apple-adi/assets/clearadi_tables.bin`, `clearadi_consts.bin`) with no `.so` files and no CPU emulator.
 
 ## Step-by-Step Reimplementation Procedure
 
@@ -182,10 +182,10 @@ headers["X-Apple-I-MD-RINFO"]    = rinfo
 | Module | Key Items |
 | --- | --- |
 | `src/adi_provision.rs` | `provision_direct`, `DeviceHeaders`, GSA bag/start/finish HTTP client |
-| `src/adi_provision_direct.rs` | Pure-Rust ClearADI start and end state machines |
-| `src/adi_otp_direct.rs` | Pure-Rust ClearADI OTP and 60-byte `MID` derivation |
+| `crates/apple-adi/src/provision.rs` | Pure-Rust ClearADI start and end state machines (`imsg::adi_provision_direct`) |
+| `crates/apple-adi/src/otp.rs` | Pure-Rust ClearADI OTP and 60-byte `MID` derivation (`imsg::adi_otp_direct`) |
 | `src/anisette.rs` | `AnisetteProvider`, `DirectAnisette`, `MacAnisetteProvider` |
-| `src/wasm_api.rs` | WebAssembly bindings (`--features adi-wasm`) |
+| `crates/apple-adi/src/wasm.rs` | WebAssembly bindings (`-p apple-adi --features wasm` / `imsg --features adi-wasm`) |
 
 ## Verification Checklist
 

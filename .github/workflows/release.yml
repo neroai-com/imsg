@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.0)"
+        description: "Release tag (e.g. v0.2.0)"
         required: true
 
 permissions:
@@ -23,36 +23,54 @@ jobs:
       matrix:
         include:
           - os: macos-latest
+            target: aarch64-apple-darwin
             artifact: macos-arm64
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            artifact: macos-x86_64
           - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
             artifact: linux-x86_64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            artifact: linux-arm64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - name: Install protoc (Ubuntu)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler pkg-config zlib1g-dev
       - name: Install protoc (macOS)
         if: runner.os == 'macOS'
         run: brew install protobuf
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
-      - name: Build release binary
-        run: cargo build --release --locked --bin imsg
-      - name: Package archive
+      - name: Build imsg and clearadi-server release binaries
+        run: |
+          cargo build --release --locked --target "${{ matrix.target }}" -p imsg --bin imsg
+          cargo build --release --locked --target "${{ matrix.target }}" -p clearadi-server --bin clearadi-server
+      - name: Package release archives
         env:
           TAG: ${{ inputs.tag || github.ref_name }}
           ARTIFACT: ${{ matrix.artifact }}
+          TARGET: ${{ matrix.target }}
         run: |
-          mkdir -p dist
-          cp target/release/imsg LICENSE NOTICE README.md dist/
-          tar -czf "imsg-${TAG}-${ARTIFACT}.tar.gz" -C dist .
+          mkdir -p dist-imsg dist-clearadi
+          cp "target/${TARGET}/release/imsg" LICENSE NOTICE README.md dist-imsg/
+          tar -czf "imsg-${TAG}-${ARTIFACT}.tar.gz" -C dist-imsg .
+
+          cp "target/${TARGET}/release/clearadi-server" LICENSE NOTICE bins/clearadi-server/README.md dist-clearadi/
+          tar -czf "clearadi-server-${TAG}-${ARTIFACT}.tar.gz" -C dist-clearadi .
       - uses: actions/upload-artifact@v4
         with:
-          name: imsg-${{ matrix.artifact }}
-          path: imsg-*.tar.gz
+          name: release-${{ matrix.artifact }}
+          path: |
+            imsg-*.tar.gz
+            clearadi-server-*.tar.gz
 
   publish:
     needs: build
@@ -69,7 +87,7 @@ jobs:
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           cd artifacts
-          sha256sum imsg-*.tar.gz > SHA256SUMS.txt
-          gh release create "$TAG" imsg-*.tar.gz SHA256SUMS.txt \
+          sha256sum imsg-*.tar.gz clearadi-server-*.tar.gz > SHA256SUMS.txt
+          gh release create "$TAG" imsg-*.tar.gz clearadi-server-*.tar.gz SHA256SUMS.txt \
             --title "imsg $TAG" \
             --notes-file ../CHANGELOG.md

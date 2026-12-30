@@ -10,8 +10,8 @@ Step-by-step protocol specification and reverse-engineering reference for every 
 | Step | Chapter | Apple Services and Daemons | Rust Reference |
 | :---: | --- | --- | --- |
 | `01` | [Architecture Overview](01-architecture-overview.md) | Trust chain, TLS roots, daemon map | `src/lib.rs`, `src/tls.rs`, `src/client.rs` |
-| `02` | [CoreADI and Anisette](02-adi-and-anisette.md) | `libCoreADI`, `akd`, `gsa.apple.com` | `src/adi_provision*.rs`, `src/adi_otp_direct.rs`, `src/anisette.rs` |
-| `03` | [NAC and Absinthe](03-nac-absinthe.md) | `IMDAppleServices`, `identity.ess.apple.com` | `src/nac.rs`, `src/nac_direct.rs`, `src/nac_sign_direct.rs`, `src/nac_v7.rs` |
+| `02` | [CoreADI and Anisette](02-adi-and-anisette.md) | `libCoreADI`, `akd`, `gsa.apple.com` | `crates/apple-adi/`, `src/adi_provision.rs`, `src/anisette.rs` |
+| `03` | [NAC and Absinthe](03-nac-absinthe.md) | `IMDAppleServices`, `identity.ess.apple.com` | `crates/apple-nac/`, `src/nac.rs` |
 | `04` | [GrandSlam SRP-6a and 2FA](04-grandslam-srp-and-2fa.md) | `akd`, `AppleIDAuthSupport`, `gsa.apple.com` | `src/srp.rs`, `src/grandslam.rs` |
 | `05` | [MME Delegates and Tokens](05-mme-delegates-and-tokens.md) | `AppleAccount`, `setup.icloud.com` | `src/mme.rs` |
 | `06` | [IDS Registration and BAA](06-ids-registration-and-baa.md) | `identityservicesd`, `IDSBAASigner`, `FTServices` | `src/csr.rs`, `src/ids.rs`, `src/sms_reg.rs` |
@@ -23,6 +23,8 @@ Step-by-step protocol specification and reverse-engineering reference for every 
 | `12` | [KT, SenderKey, and Ecosystem](12-key-transparency-sender-key-and-ecosystem.md) | `transparencyd`, StatusKit, `LocalStore` | `src/kt.rs`, `src/sender_key.rs`, `src/statuskit.rs`, `src/store.rs` |
 | `13` | [Setup, Mac/iOS BAA, and Verification](13-setup-and-baa-helper-guide.md) | Mac mini / iOS BAA signer, `imsg setup`, `imsg verify` | `src/bin/imsg.rs`, `scripts/baa-signer/` |
 | `14` | [Phone Number (`tel:`) Registration](14-phone-number-registration.md) | `IDSSMSRegistrationCenter`, `REG-REQ`/`REG-RESP`, `id-authenticate-P`, periodic re-check | `src/sms_reg.rs`, `src/ids.rs` |
+| `15` | [Workspace Crates, `clearadi-server`, and WASM](15-workspace-crates-and-clearadi-server.md) | Standalone `apple-adi` / `apple-nac`, Anisette v1/v3 HTTP server, `worker/` | `crates/apple-adi/`, `crates/apple-nac/`, `bins/clearadi-server/`, `worker/` |
+| `16` | [iCloud Keychain, KT, Focus CLI, and Daemons](16-icloud-keychain-kt-and-daemon-deployment.md) | `imsg anisette`, `imsg icloud`, `imsg kt`, `imsg focus`, Docker / `systemd` / `launchd` | `src/bin/imsg.rs`, `deploy/` |
 
 ## Reading Conventions
 

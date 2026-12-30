@@ -339,8 +339,10 @@ impl GrandSlamClient {
             Ok(r) => r,
             Err(ureq::Error::Status(code, resp)) => {
                 let body = read_response_bytes(resp).unwrap_or_default();
-                if let Some((ec, em)) = extract_status_from_plist_bytes(&body) {
-                    return Err(IMessageError::TwoFactorRejected(describe_gsa_status(ec, &em)));
+                if let Some((ec, em, au, ed)) = extract_status_from_plist_bytes(&body) {
+                    return Err(IMessageError::TwoFactorRejected(format_gsa_status_detail(
+                        ec, &em, &au, &ed,
+                    )));
                 }
                 return Err(IMessageError::TwoFactorRejected(format!(
                     "HTTP {code} rejecting 2FA code"
@@ -351,9 +353,11 @@ impl GrandSlamClient {
             }
         };
         let body = read_response_bytes(resp)?;
-        if let Some((ec, em)) = extract_status_from_plist_bytes(&body) {
+        if let Some((ec, em, au, ed)) = extract_status_from_plist_bytes(&body) {
             if ec != 0 {
-                return Err(IMessageError::TwoFactorRejected(describe_gsa_status(ec, &em)));
+                return Err(IMessageError::TwoFactorRejected(format_gsa_status_detail(
+                    ec, &em, &au, &ed,
+                )));
             }
         }
         Ok(())
@@ -435,10 +439,10 @@ impl GrandSlamClient {
             Ok(r) => r,
             Err(ureq::Error::Status(code, r)) => {
                 let err_bytes = read_response_bytes(r).unwrap_or_default();
-                if let Some((ec, em)) = extract_status_from_plist_bytes(&err_bytes) {
+                if let Some((ec, em, au, ed)) = extract_status_from_plist_bytes(&err_bytes) {
                     return Err(IMessageError::Auth(format!(
                         "GSA {stage}: {}",
-                        describe_gsa_status(ec, &em)
+                        format_gsa_status_detail(ec, &em, &au, &ed)
                     )));
                 }
                 return Err(IMessageError::Auth(format!(
@@ -471,9 +475,17 @@ impl GrandSlamClient {
                     .get("em")
                     .and_then(|v| v.as_string())
                     .unwrap_or_default();
+                let au = status
+                    .get("au")
+                    .and_then(|v| v.as_string())
+                    .unwrap_or_default();
+                let ed = status
+                    .get("ed")
+                    .and_then(|v| v.as_string())
+                    .unwrap_or_default();
                 return Err(IMessageError::Auth(format!(
                     "GSA {stage}: {}",
-                    describe_gsa_status(ec, em)
+                    format_gsa_status_detail(ec, em, au, ed)
                 )));
             }
         }
@@ -761,7 +773,21 @@ fn extract_token_map(root: &plist::Dictionary) -> HashMap<String, Vec<u8>> {
     out
 }
 
-fn extract_status_from_plist_bytes(bytes: &[u8]) -> Option<(i64, String)> {
+/// Format a GrandSlam `Response.Status` dictionary (`ec`, `em`, `au`, `ed`)
+/// into a diagnostic message including any auth-challenge (`au`) or extended
+/// description (`ed`) fields returned by Apple.
+pub fn format_gsa_status_detail(ec: i64, em: &str, au: &str, ed: &str) -> String {
+    let mut base = describe_gsa_status(ec, em);
+    if !au.is_empty() {
+        base.push_str(&format!(" [au={au}]"));
+    }
+    if !ed.is_empty() && ed != em {
+        base.push_str(&format!(" ({ed})"));
+    }
+    base
+}
+
+fn extract_status_from_plist_bytes(bytes: &[u8]) -> Option<(i64, String, String, String)> {
     let val: plist::Value = plist::from_bytes(bytes).ok()?;
     let root = val.as_dictionary()?;
     let status = root
@@ -777,7 +803,17 @@ fn extract_status_from_plist_bytes(bytes: &[u8]) -> Option<(i64, String)> {
         .and_then(|v| v.as_string())
         .unwrap_or_default()
         .to_string();
-    Some((ec, em))
+    let au = status
+        .get("au")
+        .and_then(|v| v.as_string())
+        .unwrap_or_default()
+        .to_string();
+    let ed = status
+        .get("ed")
+        .and_then(|v| v.as_string())
+        .unwrap_or_default()
+        .to_string();
+    Some((ec, em, au, ed))
 }
 
 #[cfg(test)]
@@ -889,5 +925,30 @@ mod tests {
         assert!(describe_gsa_status(-20101, "bad pass").contains("incorrect Apple ID password"));
         assert!(describe_gsa_status(-22411, "").contains("Anisette"));
         assert!(describe_gsa_status(-20209, "").contains("locked"));
+        assert!(describe_gsa_status(-22410, "").contains("rate limit"));
+        let detail = format_gsa_status_detail(
+            -22410,
+            "try again",
+            "trustedDeviceSecondaryAuth",
+            "rate limited",
+        );
+        assert!(detail.contains("[au=trustedDeviceSecondaryAuth]"));
+        assert!(detail.contains("(rate limited)"));
+    }
+
+    #[test]
+    fn extract_status_surfaces_au_and_ed() {
+        let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>Response</key><dict><key>Status</key><dict>
+<key>ec</key><integer>-22410</integer>
+<key>em</key><string>temp error</string>
+<key>au</key><string>trustedDeviceSecondaryAuth</string>
+<key>ed</key><string>extended detail</string>
+</dict></dict></dict></plist>"#;
+        let (ec, em, au, ed) = extract_status_from_plist_bytes(xml).unwrap();
+        assert_eq!(ec, -22410);
+        assert_eq!(em, "temp error");
+        assert_eq!(au, "trustedDeviceSecondaryAuth");
+        assert_eq!(ed, "extended detail");
     }
 }

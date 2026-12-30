@@ -81,3 +81,16 @@ pub enum IMessageError {
 
 /// Crate-local result alias.
 pub type Result<T> = std::result::Result<T, IMessageError>;
+
+impl From<apple_adi::AdiError> for IMessageError {
+    fn from(err: apple_adi::AdiError) -> Self {
+        IMessageError::Crypto(err.to_string())
+    }
+}
+
+#[cfg(not(feature = "adi-wasm"))]
+impl From<apple_nac::NacError> for IMessageError {
+    fn from(err: apple_nac::NacError) -> Self {
+        IMessageError::Nac(err.to_string())
+    }
+}
