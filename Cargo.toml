@@ -1,8 +1,17 @@
+[workspace]
+members = [
+    ".",
+    "crates/apple-adi",
+    "crates/apple-nac",
+    "bins/clearadi-server",
+]
+resolver = "2"
+
 [package]
 name = "imsg"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.89"
 description = "Pure-Rust iMessage protocol client, CLI, and protocol reimplementation (ADI, GSA, MME, IDS, APNs, PQ3/Tetra, MMCS, CloudKit, Key Transparency)"
 repository = "https://github.com/ehmo/imsg"
 documentation = "https://github.com/ehmo/imsg/tree/main/docs"
@@ -14,9 +23,15 @@ exclude = [
     "media/",
     "Formula/",
     "scripts/",
+    "deploy/",
+    "worker/",
 ]
 
 [dependencies]
+# Workspace protocol crates (Apache-2.0)
+apple-adi = { path = "crates/apple-adi", version = "0.2.0" }
+apple-nac = { path = "crates/apple-nac", version = "0.2.0", optional = true }
+
 # Crypto
 sha2 = { version = "0.10", optional = true }
 sha1 = { version = "0.10", optional = true }
@@ -75,9 +90,25 @@ name = "send_message"
 path = "examples/send_message.rs"
 required-features = ["full"]
 
+[[example]]
+name = "anisette_only"
+path = "examples/anisette_only.rs"
+required-features = ["full"]
+
+[[example]]
+name = "icloud_crypto_demo"
+path = "examples/icloud_crypto_demo.rs"
+required-features = ["full"]
+
+[[example]]
+name = "listen_bot"
+path = "examples/listen_bot.rs"
+required-features = ["full"]
+
 [features]
 default = ["full"]
 full = [
+    "dep:apple-nac",
     "dep:sha2",
     "sha1",
     "hmac",
@@ -97,7 +128,7 @@ full = [
     "prost",
     "flate2",
 ]
-adi-wasm = ["dep:wasm-bindgen", "dep:sha2", "rand"]
+adi-wasm = ["apple-adi/wasm", "dep:wasm-bindgen", "dep:sha2", "rand"]
 
 [profile.release]
 opt-level = "z"

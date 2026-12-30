@@ -34,7 +34,7 @@ use imsg::messages::{
 use imsg::nac::{NacProvider, PureRustNacProvider};
 use imsg::ngm::NgmIdentity;
 use imsg::store::{AttemptLedger, LocalStore, StateDirLock, StoredMessage};
-use imsg::{msgtext, pcs, pcs_zone};
+use imsg::{ckks, kt, msgtext, pcs, pcs_zone, recover, statuskit};
 use rand::RngCore;
 use serde_json::json;
 use std::collections::HashMap;
@@ -3406,6 +3406,532 @@ fn cmd_attachment(
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Extended ecosystem commands: anisette, icloud, kt, focus
+// ---------------------------------------------------------------------------
+
+fn cmd_anisette(dir: &Path, v3: bool) -> Result<()> {
+    let (_, adi_identifier) = device_identity(dir)?;
+    let mut ani = anisette(dir, &adi_identifier)?;
+    let data = ani.get_data()?;
+    let mut obj = serde_json::Map::new();
+    if v3 {
+        obj.insert("result".into(), json!("Headers"));
+    }
+    obj.insert("X-Apple-I-MD".into(), json!(data.one_time_password));
+    obj.insert("X-Apple-I-MD-M".into(), json!(data.machine_id));
+    obj.insert("X-Apple-I-MD-RINFO".into(), json!(data.routing_info_decimal()));
+    obj.insert("X-Apple-I-MD-LU".into(), json!(data.local_user_uuid));
+    obj.insert("X-Mme-Device-Id".into(), json!(data.device_id));
+    obj.insert("X-MMe-Client-Info".into(), json!(data.client_info_or_default()));
+    obj.insert("X-Apple-I-Client-Time".into(), json!(data.client_time));
+    obj.insert("X-Apple-I-TimeZone".into(), json!(data.timezone));
+    obj.insert("X-Apple-Locale".into(), json!(data.locale));
+    if !data.serial_number.is_empty() {
+        obj.insert("X-Apple-I-SRL-NO".into(), json!(data.serial_number));
+    }
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::Value::Object(obj))
+            .map_err(|e| IMessageError::Anisette(format!("encode headers: {e}")))?
+    );
+    Ok(())
+}
+
+/// Resolve a short iCloud service alias (`messages`, `photos`, `keychain`,
+/// `notes`, `reminders`, `drive`, `safari`, `backup`) or raw `com.apple.*`
+/// container name into `(container_id, default_bundle_id)`.
+fn resolve_icloud_container(name: &str, bundle_override: Option<&str>) -> (String, String) {
+    let (container, default_bundle) = match name.trim().to_ascii_lowercase().as_str() {
+        "messages" | "imessage" => ("com.apple.messages.cloud", "com.apple.imagent"),
+        "photos" => ("com.apple.photos.cloud", "com.apple.cloudphotod"),
+        "keychain" | "ckks" | "pcs" => ("com.apple.security.keychain", "com.apple.security.cuttlefish"),
+        "notes" => ("com.apple.Notes", "com.apple.Notes"),
+        "reminders" => ("com.apple.reminders", "com.apple.reminders"),
+        "drive" | "clouddocs" | "icloud-drive" => ("com.apple.CloudDocs", "com.apple.cloudd"),
+        "safari" => ("com.apple.Safari", "com.apple.Safari"),
+        "backup" => ("com.apple.Backup", "com.apple.backupd"),
+        _ => (name.trim(), "com.apple.cloudd"),
+    };
+    (
+        container.to_string(),
+        bundle_override.unwrap_or(default_bundle).to_string(),
+    )
+}
+
+fn ensure_mme_session(dir: &Path) -> Result<(Client, Box<dyn AnisetteProvider>, String)> {
+    let (headers, adi_identifier) = device_identity(dir)?;
+    let mut ani = anisette(dir, &adi_identifier)?;
+    let mut client = load_client(dir)?;
+    let mme_token = if let Some(ck_sess) = client.cloudkit_session() {
+        ck_sess.mme_auth_token.clone()
+    } else {
+        let email = resolve_email(dir)?;
+        let tok = client
+            .mme_login(&email, &headers.unique_device_id, &mut *ani)?
+            .mme_auth_token
+            .clone();
+        client.save_state(&client_state_path(dir))?;
+        tok
+    };
+    Ok((client, ani, mme_token))
+}
+
+fn cmd_icloud_services(dir: &Path, as_json: bool) -> Result<()> {
+    let (client, mut ani, _mme_token) = ensure_mme_session(dir)?;
+    let bundle = client.fetch_account_settings(&mut *ani)?;
+    let mut names: Vec<String> = bundle.dataclasses.keys().cloned().collect();
+    names.sort();
+    if as_json {
+        let out = json!({
+            "escrow_proxy_url": bundle.escrow_proxy_url,
+            "i_cdp_enabled": bundle.policy.i_cdp_enabled,
+            "pcs_deleted": bundle.policy.pcs_deleted,
+            "dataclass_count": names.len(),
+            "dataclasses": names,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out)
+                .map_err(|e| IMessageError::CloudKit(format!("encode json: {e}")))?
+        );
+    } else {
+        println!(
+            "iCloud account policy: iCDPEnabled={:?} pcsDeleted={:?} escrow={:?}",
+            bundle.policy.i_cdp_enabled, bundle.policy.pcs_deleted, bundle.escrow_proxy_url
+        );
+        println!("Dataclasses ({}):", names.len());
+        for name in names {
+            println!("  - {name}");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_icloud_zones(dir: &Path, container_arg: &str, bundle_override: Option<&str>) -> Result<()> {
+    let (container, bundle_id) = resolve_icloud_container(container_arg, bundle_override);
+    let (client, mut ani, mme_token) = ensure_mme_session(dir)?;
+    let ck_sess = client
+        .cloudkit_session()
+        .ok_or_else(|| IMessageError::CloudKit("no CloudKit session available".into()))?;
+    let mut ck = CloudKitClient::with_container(ck_sess, &container, &bundle_id);
+    let ani_data = ani.get_data()?;
+    ck.ck_app_init(&mme_token, &ani_data)?;
+    let zones = ck.list_zones(&mut *ani)?;
+    println!("container={container} bundle={bundle_id} zones ({}):", zones.len());
+    for z in zones {
+        println!("  - {z}");
+    }
+    Ok(())
+}
+
+fn cmd_icloud_keychain(
+    dir: &Path,
+    zone: &str,
+    tlk_hex: Option<&str>,
+    pcs_only: bool,
+    as_json: bool,
+) -> Result<()> {
+    let (client, mut ani, mme_token) = ensure_mme_session(dir)?;
+    let ck_sess = client
+        .cloudkit_session()
+        .ok_or_else(|| IMessageError::CloudKit("no CloudKit session available".into()))?;
+    let mut ck = CloudKitClient::for_keychain(ck_sess);
+    let ani_data = ani.get_data()?;
+    ck.ck_app_init(&mme_token, &ani_data)?;
+    const MAX_KEYCHAIN_PAGES: usize = 25;
+    let mut records = Vec::new();
+    for rec_type in ["synckey", "item"] {
+        let mut cursor: Option<Vec<u8>> = None;
+        for _ in 0..MAX_KEYCHAIN_PAGES {
+            let (page, next) =
+                ck.query_records(&mut *ani, zone, "", rec_type, Some(200), cursor.as_deref())?;
+            records.extend(page);
+            match next {
+                Some(tok) if !tok.is_empty() => cursor = Some(tok),
+                _ => break,
+            }
+        }
+    }
+
+    let Some(tlk_raw) = tlk_hex else {
+        let mut type_counts: HashMap<String, usize> = HashMap::new();
+        for rec in &records {
+            let ty = rec
+                .r#type
+                .as_ref()
+                .and_then(|t| t.name.clone())
+                .unwrap_or_else(|| "<unknown>".into());
+            *type_counts.entry(ty).or_insert(0) += 1;
+        }
+        if as_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "zone": zone,
+                    "record_count": records.len(),
+                    "record_types": type_counts,
+                    "note": "pass --tlk-hex <64-hex> (or IMSG_CKKS_TLK_HEX) to unwrap CKKS keys and decrypt item metadata"
+                }))
+                .unwrap()
+            );
+        } else {
+            println!("zone={zone}: fetched {} encrypted CKKS record(s)", records.len());
+            for (ty, count) in type_counts {
+                println!("  {ty}: {count}");
+            }
+            println!(
+                "Pass --tlk-hex <64-hex> (or IMSG_CKKS_TLK_HEX) to unwrap the CKKS hierarchy and list decrypted metadata."
+            );
+        }
+        return Ok(());
+    };
+
+    let tlk_bytes = hex::decode(tlk_raw.trim())
+        .map_err(|e| IMessageError::Crypto(format!("invalid --tlk-hex: {e}")))?;
+    if tlk_bytes.len() != 32 && tlk_bytes.len() != 64 {
+        return Err(IMessageError::Crypto(format!(
+            "CKKS TLK must be 32 or 64 bytes (got {} bytes)",
+            tlk_bytes.len()
+        )));
+    }
+    let siv_tlk = imsg::keychain::SivKey(tlk_bytes);
+    let (_hierarchy, items) = ckks::decrypt_zone_records(zone, &records, &siv_tlk)?;
+
+    if pcs_only {
+        let pcs_keys = ckks::extract_pcs_service_keys(&items);
+        if as_json {
+            let rows: Vec<_> = pcs_keys
+                .iter()
+                .map(|k| {
+                    json!({
+                        "service_name": k.service_name,
+                        "service_id": k.service_id,
+                        "public_x_hex": hex::encode(&k.public_x),
+                    })
+                })
+                .collect();
+            println!("{}", serde_json::to_string_pretty(&rows).unwrap());
+        } else {
+            println!("PCS service keys ({}):", pcs_keys.len());
+            for k in pcs_keys {
+                println!(
+                    "  {} | service_id={:?} | pub_x={}..",
+                    k.service_name,
+                    k.service_id,
+                    hex::encode(&k.public_x[..k.public_x.len().min(8)])
+                );
+            }
+        }
+    } else if as_json {
+        let rows: Vec<_> = items
+            .iter()
+            .map(|it| {
+                json!({
+                    "uuid": it.uuid,
+                    "label": it.label,
+                    "service": it.service,
+                    "access_group": it.access_group,
+                    "v_data_len": it.v_data.as_ref().map(|v| v.len()).unwrap_or(0),
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&rows).unwrap());
+    } else {
+        println!(
+            "Decrypted {} CKKS item(s) in zone={zone} (secrets redacted):",
+            items.len()
+        );
+        for it in items {
+            println!(
+                "  {} | label={:?} | service={:?} | agrp={:?} | v_data={}B",
+                it.uuid,
+                it.label,
+                it.service,
+                it.access_group,
+                it.v_data.as_ref().map(|v| v.len()).unwrap_or(0)
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Generate a formatted 28-character Apple Account Recovery Key
+/// (`XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX`, 7 groups of 4 chars over Apple's
+/// unambiguous 32-symbol alphabet).
+fn generate_recovery_key_formatted() -> String {
+    const ALPHABET: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+    let mut raw = [0u8; 28];
+    rand::rngs::OsRng.fill_bytes(&mut raw);
+    let mut out = String::with_capacity(34);
+    for (i, b) in raw.iter().enumerate() {
+        if i > 0 && i % 4 == 0 {
+            out.push('-');
+        }
+        out.push(ALPHABET[(b & 0x1F) as usize] as char);
+    }
+    out
+}
+
+fn cmd_icloud_recovery_key(args: &[String]) -> Result<()> {
+    match args.get(3).map(String::as_str) {
+        Some("generate") => {
+            let rk = generate_recovery_key_formatted();
+            let normalized = recover::normalize_recovery_key(&rk);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "recovery_key": rk,
+                    "normalized": normalized,
+                    "length": normalized.len(),
+                }))
+                .unwrap()
+            );
+            Ok(())
+        }
+        Some("normalize") => {
+            let raw = args.get(4).ok_or_else(|| {
+                IMessageError::Crypto(
+                    "usage: imsg icloud recovery-key normalize <XXXX-XXXX-...>".into(),
+                )
+            })?;
+            let normalized = recover::normalize_recovery_key(raw);
+            let valid = normalized.len() == 28
+                && normalized
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "normalized": normalized,
+                    "length": normalized.len(),
+                    "valid_28_char": valid,
+                }))
+                .unwrap()
+            );
+            if !valid {
+                return Err(IMessageError::Crypto(format!(
+                    "expected 28 alphanumeric characters after normalization, got {}",
+                    normalized.len()
+                )));
+            }
+            Ok(())
+        }
+        _ => Err(IMessageError::Crypto(
+            "usage: imsg icloud recovery-key <generate | normalize <KEY>>".into(),
+        )),
+    }
+}
+
+fn decode_hex_or_b64(input: &str) -> Result<Vec<u8>> {
+    use base64::Engine as _;
+    let trimmed = input.trim();
+    if trimmed.len().is_multiple_of(2) && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if let Ok(bytes) = hex::decode(trimmed) {
+            return Ok(bytes);
+        }
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(trimmed)
+        .map_err(|e| IMessageError::Crypto(format!("input is neither valid hex nor base64: {e}")))
+}
+
+fn cmd_kt_inspect(dir: &Path, uri: &str) -> Result<()> {
+    let handle = resolve_handle(dir)?;
+    let mut bundle = open_courier_bundle(dir, &handle)?;
+    let signer = IdSigningKey::Rsa {
+        key: &bundle.ids_key,
+        cert_der: &bundle.ids_cert,
+    };
+    let targets = bundle
+        .messenger
+        .query_devices(&[uri.to_string()], &signer)?;
+    let rows: Vec<_> = targets
+        .iter()
+        .map(|t| {
+            json!({
+                "participant": t.participant,
+                "push_token_hex": hex::encode(&t.push_token),
+                "has_ngm": t.ngm.is_some(),
+                "has_tetra_pq3": t.tetra.is_some(),
+                "tetra_version": t.tetra.as_ref().map(|x| x.tetra_version),
+                "linked_uris": t.linked_uris,
+                "kt_version": t.capabilities.kt_version,
+            })
+        })
+        .collect();
+    println!("{}", serde_json::to_string_pretty(&rows).unwrap());
+    Ok(())
+}
+
+fn cmd_kt_verify_vrf(
+    pubkey_hex: &str,
+    alpha_raw: &str,
+    alpha_is_hex: bool,
+    proof_hex: &str,
+    suite_name: &str,
+) -> Result<()> {
+    let suite = match suite_name.to_ascii_lowercase().as_str() {
+        "ell2" | "0x04" | "4" => kt::EcvrfSuite::Ed25519Sha512Ell2,
+        "tai" | "0x03" | "3" => kt::EcvrfSuite::Ed25519Sha512Tai,
+        other => {
+            return Err(IMessageError::Crypto(format!(
+                "unknown VRF suite '{other}' (expected ell2 or tai)"
+            )));
+        }
+    };
+    let pk_vec = hex::decode(pubkey_hex.trim())
+        .map_err(|e| IMessageError::Crypto(format!("invalid --pubkey hex: {e}")))?;
+    let pk: [u8; 32] = pk_vec
+        .as_slice()
+        .try_into()
+        .map_err(|_| IMessageError::Crypto("VRF public key must be 32 bytes (64 hex)".into()))?;
+    let proof = hex::decode(proof_hex.trim())
+        .map_err(|e| IMessageError::Crypto(format!("invalid --proof hex: {e}")))?;
+    let alpha = if alpha_is_hex {
+        hex::decode(alpha_raw.trim())
+            .map_err(|e| IMessageError::Crypto(format!("invalid --alpha-hex: {e}")))?
+    } else {
+        alpha_raw.as_bytes().to_vec()
+    };
+    let beta = kt::ecvrf_verify_suite(suite, &pk, &proof, &alpha)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "verified": true,
+            "suite": format!("{suite:?}"),
+            "beta_hex": hex::encode(beta),
+            "map_index_hex": hex::encode(&beta[..32]),
+        }))
+        .unwrap()
+    );
+    Ok(())
+}
+
+fn cmd_kt_gossip_decode(encoded: &str) -> Result<()> {
+    let bytes = decode_hex_or_b64(encoded)?;
+    let gossip = kt::KtGossipData::decode(&bytes)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "tree_id": gossip.tree_id,
+            "tree_size": gossip.tree_size,
+            "timestamp_ms": gossip.timestamp_ms,
+            "root_hash_hex": hex::encode(gossip.root_hash),
+            "signature_len": gossip.signature.len(),
+            "signature_hex": hex::encode(&gossip.signature),
+        }))
+        .unwrap()
+    );
+    Ok(())
+}
+
+fn cmd_focus_encode(
+    is_available: bool,
+    mode_id: Option<String>,
+    expires_at_s: Option<u64>,
+    channel_id: &str,
+    key_hex: Option<&str>,
+) -> Result<()> {
+    use base64::Engine as _;
+    let channel = match key_hex {
+        Some(kh) => {
+            let kb = hex::decode(kh.trim())
+                .map_err(|e| IMessageError::Crypto(format!("invalid --key-hex: {e}")))?;
+            let key: [u8; 32] = kb
+                .as_slice()
+                .try_into()
+                .map_err(|_| IMessageError::Crypto("StatusKit key must be 32 bytes (64 hex)".into()))?;
+            statuskit::StatusChannelKey {
+                channel_id: channel_id.to_string(),
+                key,
+            }
+        }
+        None => statuskit::StatusChannelKey::generate(channel_id),
+    };
+    let status = if is_available {
+        statuskit::AvailabilityStatus::available()
+    } else {
+        statuskit::AvailabilityStatus::silenced(mode_id, expires_at_s)
+    };
+    let now_s = now_unix_secs();
+    let payload_bytes = status.to_bplist();
+    let req = statuskit::StatusPublishRequest {
+        status_unique_id: format!("STATUS-{now_s}"),
+        status_type: statuskit::STATUS_TYPE_AVAILABILITY.to_string(),
+        date_created_s: now_s,
+        is_scheduled_request: false,
+        is_secondary_device_republish: false,
+        payload_bytes: payload_bytes.clone(),
+    };
+    let enc = statuskit::seal_status_update(&channel, &req)?;
+    let wire = enc.to_bplist();
+    let b64 = base64::engine::general_purpose::STANDARD;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "channel_id": channel.channel_id,
+            "key_hex": hex::encode(channel.key),
+            "is_available": status.is_available,
+            "focus_mode_id": status.focus_mode_id,
+            "expires_at_s": status.expires_at_s,
+            "payload_b64": b64.encode(&payload_bytes),
+            "encrypted_b64": b64.encode(&wire),
+        }))
+        .unwrap()
+    );
+    Ok(())
+}
+
+/// Extract the first positional argument after `start_idx`, skipping known
+/// `--flag <value>` pairs so options work in any position.
+fn first_positional_after(args: &[String], start_idx: usize, value_flags: &[&str]) -> Option<String> {
+    let mut i = start_idx;
+    while i < args.len() {
+        let cur = args[i].as_str();
+        if value_flags.contains(&cur) {
+            i += 2;
+        } else if cur.starts_with("--") {
+            i += 1;
+        } else {
+            return Some(args[i].clone());
+        }
+    }
+    None
+}
+
+fn cmd_focus_decode(channel_id: &str, key_hex: &str, raw_blob: &str) -> Result<()> {
+    let kb = hex::decode(key_hex.trim())
+        .map_err(|e| IMessageError::Crypto(format!("invalid --key-hex: {e}")))?;
+    let key: [u8; 32] = kb
+        .as_slice()
+        .try_into()
+        .map_err(|_| IMessageError::Crypto("StatusKit key must be 32 bytes (64 hex)".into()))?;
+    let ch = statuskit::StatusChannelKey {
+        channel_id: channel_id.to_string(),
+        key,
+    };
+    let wire = decode_hex_or_b64(raw_blob)?;
+    let upd = statuskit::EncryptedStatusUpdate::from_bplist(&wire)?;
+    let plain = statuskit::open_status_update(&ch, &upd)?;
+    let status = statuskit::AvailabilityStatus::from_bplist(&plain)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "channel_id": upd.channel_id,
+            "status_unique_id": upd.status_unique_id,
+            "status_type": upd.status_type,
+            "date_created_s": upd.date_created_s,
+            "is_available": status.is_available,
+            "focus_mode_id": status.focus_mode_id,
+            "expires_at_s": status.expires_at_s,
+            "version": status.version,
+        }))
+        .unwrap()
+    );
+    Ok(())
+}
+
 fn print_help(dir: &Path) {
     eprintln!("imsg {} - pure-Rust iMessage client and CLI", VERSION);
     eprintln!("state dir: {} (override via IMSG_STATE_DIR)", dir.display());
@@ -3474,6 +4000,25 @@ fn print_help(dir: &Path) {
     eprintln!(
         "  photos [--deleted]                 List iCloud Photos records (or Recently Deleted)"
     );
+    eprintln!();
+    eprintln!("Anisette, iCloud Keychain, Key Transparency & StatusKit:");
+    eprintln!("  anisette [--v3]                    Print fresh local ClearADI Anisette headers as JSON");
+    eprintln!("  icloud services [--json]           List enabled iCloud dataclasses and account policy");
+    eprintln!("  icloud zones [--container NAME] [--bundle ID]");
+    eprintln!("                                     List CloudKit zones (messages|photos|keychain|notes|reminders|drive|<id>)");
+    eprintln!("  icloud keychain [--zone ZONE] [--tlk-hex HEX] [--pcs-only] [--json]");
+    eprintln!("                                     List/decrypt CKKS Keychain metadata & PCS service keys");
+    eprintln!("  icloud recovery-key <generate | normalize KEY>");
+    eprintln!("                                     Generate or validate a 28-char Apple Recovery Key (offline)");
+    eprintln!("  icloud photos [--deleted]          List iCloud Photos records (alias for `imsg photos`)");
+    eprintln!("  kt inspect <handle>                Inspect peer device Key Transparency & PQ3 metadata");
+    eprintln!("  kt verify-vrf --pubkey HEX (--alpha STR | --alpha-hex HEX) --proof HEX [--suite ell2|tai]");
+    eprintln!("                                     Verify an RFC 9381 Ed25519 ECVRF proof (offline)");
+    eprintln!("  kt gossip-decode <hex|base64>      Decode a KtGossipData wire blob (offline)");
+    eprintln!("  focus encode <--available|--dnd> [--mode ID] [--expires SECS] [--channel ID] [--key-hex HEX]");
+    eprintln!("                                     Seal a StatusKit Focus availability update (offline)");
+    eprintln!("  focus decode --channel ID --key-hex HEX <hex|base64>");
+    eprintln!("                                     Decrypt and parse a StatusKit Focus update (offline)");
 }
 
 fn main() {
@@ -3931,6 +4476,107 @@ fn main() {
             let deleted = args.iter().any(|a| a == "--deleted");
             cmd_photos(&dir, deleted).map(|_| 0)
         }
+        "anisette" => {
+            let v3 = args.iter().any(|a| a == "--v3");
+            cmd_anisette(&dir, v3).map(|_| 0)
+        }
+        "icloud" => match args.get(2).map(String::as_str) {
+            Some("services") => {
+                let as_json = args.iter().any(|a| a == "--json");
+                cmd_icloud_services(&dir, as_json).map(|_| 0)
+            }
+            Some("zones") => {
+                let container = flag_value(&args, "--container")
+                    .unwrap_or_else(|| "messages".to_string());
+                let bundle = flag_value(&args, "--bundle");
+                cmd_icloud_zones(&dir, &container, bundle.as_deref()).map(|_| 0)
+            }
+            Some("keychain") => {
+                let zone = flag_value(&args, "--zone")
+                    .unwrap_or_else(|| "ProtectedCloudStorage".to_string());
+                let tlk = flag_value(&args, "--tlk-hex")
+                    .or_else(|| std::env::var("IMSG_CKKS_TLK_HEX").ok());
+                let pcs_only = args.iter().any(|a| a == "--pcs-only");
+                let as_json = args.iter().any(|a| a == "--json");
+                cmd_icloud_keychain(&dir, &zone, tlk.as_deref(), pcs_only, as_json).map(|_| 0)
+            }
+            Some("recovery-key") => cmd_icloud_recovery_key(&args).map(|_| 0),
+            Some("photos") => {
+                let deleted = args.iter().any(|a| a == "--deleted");
+                cmd_photos(&dir, deleted).map(|_| 0)
+            }
+            _ => Err(IMessageError::CloudKit(
+                "usage: imsg icloud <services | zones | keychain | recovery-key | photos>".into(),
+            )),
+        },
+        "kt" => match args.get(2).map(String::as_str) {
+            Some("inspect") => match args.get(3) {
+                Some(uri) => cmd_kt_inspect(&dir, &normalize_handle(uri)).map(|_| 0),
+                None => Err(IMessageError::Ids("usage: imsg kt inspect <handle>".into())),
+            },
+            Some("verify-vrf") => (|| {
+                let pk = flag_value(&args, "--pubkey").ok_or_else(|| {
+                    IMessageError::Crypto("missing --pubkey <64-hex>".into())
+                })?;
+                let proof = flag_value(&args, "--proof").ok_or_else(|| {
+                    IMessageError::Crypto("missing --proof <160-hex>".into())
+                })?;
+                let suite = flag_value(&args, "--suite").unwrap_or_else(|| "ell2".into());
+                let (alpha, is_hex) = if let Some(ah) = flag_value(&args, "--alpha-hex") {
+                    (ah, true)
+                } else if let Some(a) = flag_value(&args, "--alpha") {
+                    (a, false)
+                } else {
+                    return Err(IMessageError::Crypto(
+                        "missing --alpha <string> or --alpha-hex <hex>".into(),
+                    ));
+                };
+                cmd_kt_verify_vrf(&pk, &alpha, is_hex, &proof, &suite).map(|_| 0)
+            })(),
+            Some("gossip-decode") => match args.get(3) {
+                Some(blob) => cmd_kt_gossip_decode(blob).map(|_| 0),
+                None => Err(IMessageError::Crypto(
+                    "usage: imsg kt gossip-decode <hex|base64>".into(),
+                )),
+            },
+            _ => Err(IMessageError::Crypto(
+                "usage: imsg kt <inspect <handle> | verify-vrf ... | gossip-decode <blob>>".into(),
+            )),
+        },
+        "focus" => match args.get(2).map(String::as_str) {
+            Some("encode") => (|| {
+                let avail = args.iter().any(|a| a == "--available");
+                let dnd = args.iter().any(|a| a == "--dnd");
+                if avail == dnd {
+                    return Err(IMessageError::Protocol(
+                        "usage: imsg focus encode <--available | --dnd> [--mode ID] [--expires SECS] [--channel ID] [--key-hex HEX]".into(),
+                    ));
+                }
+                let mode = flag_value(&args, "--mode");
+                let expires = flag_value(&args, "--expires").and_then(|s| s.parse::<u64>().ok());
+                let channel = flag_value(&args, "--channel").unwrap_or_else(|| "CH-FOCUS-1".into());
+                let key_hex = flag_value(&args, "--key-hex");
+                cmd_focus_encode(avail, mode, expires, &channel, key_hex.as_deref()).map(|_| 0)
+            })(),
+            Some("decode") => (|| {
+                let channel = flag_value(&args, "--channel").ok_or_else(|| {
+                    IMessageError::Protocol("missing --channel <id>".into())
+                })?;
+                let key_hex = flag_value(&args, "--key-hex").ok_or_else(|| {
+                    IMessageError::Protocol("missing --key-hex <64-hex>".into())
+                })?;
+                let blob = first_positional_after(&args, 3, &["--channel", "--key-hex"])
+                    .ok_or_else(|| {
+                        IMessageError::Protocol(
+                            "usage: imsg focus decode --channel ID --key-hex HEX <hex|base64>".into(),
+                        )
+                    })?;
+                cmd_focus_decode(&channel, &key_hex, &blob).map(|_| 0)
+            })(),
+            _ => Err(IMessageError::Protocol(
+                "usage: imsg focus <encode | decode> ...".into(),
+            )),
+        },
         other => {
             eprintln!("unknown command: {other}");
             print_help(&dir);
@@ -4265,5 +4911,65 @@ mod tests {
         let err = guard_register_attempt(&dir, false).unwrap_err().to_string();
         assert!(err.contains("attempt cap"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_icloud_container_maps_known_aliases_and_custom_ids() {
+        assert_eq!(
+            resolve_icloud_container("keychain", None),
+            (
+                "com.apple.security.keychain".into(),
+                "com.apple.security.cuttlefish".into()
+            )
+        );
+        assert_eq!(
+            resolve_icloud_container("notes", None),
+            ("com.apple.Notes".into(), "com.apple.Notes".into())
+        );
+        assert_eq!(
+            resolve_icloud_container("com.apple.Custom", Some("com.apple.MyApp")),
+            ("com.apple.Custom".into(), "com.apple.MyApp".into())
+        );
+    }
+
+    #[test]
+    fn generated_recovery_key_has_valid_format_and_normalizes_to_28_chars() {
+        let rk = generate_recovery_key_formatted();
+        assert_eq!(rk.len(), 34);
+        assert_eq!(rk.split('-').count(), 7);
+        assert!(rk.split('-').all(|g| g.len() == 4));
+        let norm = recover::normalize_recovery_key(&rk);
+        assert_eq!(norm.len(), 28);
+    }
+
+    #[test]
+    fn decode_hex_or_b64_handles_both_encodings() {
+        use base64::Engine as _;
+        let raw = b"hello world!";
+        assert_eq!(decode_hex_or_b64(&hex::encode(raw)).unwrap(), raw);
+        assert_eq!(
+            decode_hex_or_b64(&base64::engine::general_purpose::STANDARD.encode(raw)).unwrap(),
+            raw
+        );
+    }
+
+    #[test]
+    fn first_positional_after_accepts_flags_before_or_after_blob() {
+        let a: Vec<String> = ["imsg", "focus", "decode", "--channel", "CH1", "--key-hex", "AA", "BLOB"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let b: Vec<String> = ["imsg", "focus", "decode", "BLOB", "--channel", "CH1", "--key-hex", "AA"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            first_positional_after(&a, 3, &["--channel", "--key-hex"]).as_deref(),
+            Some("BLOB")
+        );
+        assert_eq!(
+            first_positional_after(&b, 3, &["--channel", "--key-hex"]).as_deref(),
+            Some("BLOB")
+        );
     }
 }

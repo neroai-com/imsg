@@ -1,6 +1,3 @@
-//! Device property inputs and precomputed constant lookup tables for direct
-//! pure-Rust NAC and ClearADI execution.
+//! Device property inputs re-exported from [`apple_nac::device`].
 
-pub mod device;
-
-pub use device::{golden_device_properties, DeviceProperties};
+pub use apple_nac::device::{self, golden_device_properties, DeviceProperties};

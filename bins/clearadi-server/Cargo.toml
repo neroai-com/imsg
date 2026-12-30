@@ -1,0 +1,21 @@
+[package]
+name = "clearadi-server"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Standalone pure-Rust Anisette v1/v3 HTTP server backed by ClearADI (zero Apple binaries, zero APK downloads)"
+repository = "https://github.com/ehmo/imsg"
+license-file = "../../LICENSE"
+keywords = ["apple", "anisette", "adi", "clearadi", "sidestore"]
+categories = ["command-line-utilities", "web-programming::http-server"]
+
+[[bin]]
+name = "clearadi-server"
+path = "src/main.rs"
+
+[dependencies]
+hex = "0.4"
+imsg = { path = "../..", version = "0.2.0" }
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

@@ -383,8 +383,15 @@ impl AnisetteProvider for MacAnisetteProvider {
             }
             Self::Url(url) => {
                 let agent = crate::tls::apple_no_redirect_agent();
-                let resp = agent
-                    .get(url)
+                let mut req = agent.get(url);
+                let token = std::env::var("IMSG_ANISETTE_TOKEN")
+                    .or_else(|_| std::env::var("ANISETTE_TOKEN"))
+                    .ok()
+                    .filter(|t| !t.trim().is_empty());
+                if let Some(tok) = token {
+                    req = req.set("Authorization", &format!("Bearer {}", tok.trim()));
+                }
+                let resp = req
                     .call()
                     .map_err(|e| IMessageError::Anisette(format!("GET {url} failed: {e}")))?;
                 let mut bytes = Vec::new();

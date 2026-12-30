@@ -1,0 +1,6 @@
+name = "clearadi-worker"
+main = "src/index.js"
+compatibility_date = "2026-09-01"
+
+# Build the WASM package first from the repository root:
+#   wasm-pack build crates/apple-adi --target web --features wasm --out-dir ../../worker/pkg

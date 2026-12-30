@@ -1,0 +1,38 @@
+# Hardened systemd service for running `imsg listen` 24/7 on Linux
+# (x86_64 or arm64 / Raspberry Pi).
+#
+# Install:
+#   sudo useradd -r -m -d /var/lib/imsg -s /usr/sbin/nologin imsg
+#   sudo install -d -o imsg -g imsg -m 0700 /var/lib/imsg/state /var/lib/imsg/downloads
+#   sudo cp deploy/imsg-listen.service /etc/systemd/system/imsg-listen.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now imsg-listen.service
+#   journalctl -u imsg-listen.service -f
+
+[Unit]
+Description=imsg — Pure-Rust Apple iMessage APNs Courier Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=imsg
+Group=imsg
+Environment=IMSG_STATE_DIR=/var/lib/imsg/state
+Environment=RUST_LOG=info
+# Optional: enable automatic ~90-day IDS cert renewal via a remote BAA signer:
+# ExecStart=/usr/local/bin/imsg listen --interval 10 --download-attachments /var/lib/imsg/downloads --auto-renew --baa-url http://127.0.0.1:8787
+ExecStart=/usr/local/bin/imsg listen --interval 10 --download-attachments /var/lib/imsg/downloads
+Restart=on-failure
+RestartSec=10
+
+# Filesystem and privilege hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/imsg
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

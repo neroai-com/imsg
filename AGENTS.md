@@ -89,13 +89,30 @@ imsg read --out /path/to/messages.jsonl
 imsg poll --interval 15 --out /path/to/messages.jsonl
 ```
 
+### Local Anisette, iCloud, Key Transparency, and StatusKit Commands
+
+```bash
+imsg anisette --v3                              # Local ClearADI headers JSON (offline after provision)
+imsg icloud services --json                     # List enabled iCloud dataclasses and account policy
+imsg icloud zones --container keychain          # List zones in any CloudKit container
+imsg icloud keychain --zone ProtectedCloudStorage --json
+imsg icloud recovery-key generate               # Generate 28-char Apple Recovery Key (offline)
+imsg kt inspect friend@example.com              # Inspect peer device KT & PQ3 capabilities
+imsg focus encode --dnd --channel CH-FOCUS-1    # Seal a StatusKit Focus update (offline)
+```
+
+For a standalone Anisette v1/v3 HTTP server (no `.so` binaries, no APK downloads), run `clearadi-server serve` (`bins/clearadi-server/`). For 24/7 headless `imsg listen`, see `deploy/` (`Dockerfile`, `imsg-listen.service`, `com.ehmo.imsg.plist`).
+
 ## 5. Rust Library Integration (`Cargo.toml`)
 
-Add `imsg` as a library dependency to build custom daemons, bots, or bridges directly in Rust:
+Add `imsg` (or individual Apache-2.0 workspace crates `apple-adi` / `apple-nac`) in `Cargo.toml`:
 
 ```toml
 [dependencies]
 imsg = { git = "https://github.com/ehmo/imsg" }
+# Or depend only on the standalone Apache-2.0 primitives:
+# apple-adi = { git = "https://github.com/ehmo/imsg" }
+# apple-nac = { git = "https://github.com/ehmo/imsg" }
 ```
 
 Core entry points:
@@ -127,3 +144,7 @@ imsg = { git = "https://github.com/ehmo/imsg", default-features = false, feature
 | `store.json` | `0600` | Local conversations, messages, peer caches, and ratchet heads |
 
 Never delete `device.json` or `ngm_identity.json` while keeping `ids_cert.der`; doing so breaks signature and PQ3 prekey consistency.
+
+## Task output cleanup
+
+- When finishing a task, run `project-cleanup` to preview disposable outputs and `project-cleanup run` to clear idle `target/debug`, `target/doc`, and stale `target/release` artifacts while preserving logs, test records, and identity state.

@@ -3,7 +3,7 @@
 //! Pure-Rust implementation verified against live Apple GSA vectors.
 //! Table assets are data only; no Apple binary or interpreter runs here.
 
-use crate::adi_tables::{byte_of, byte_table, consts16, put_u32le, rotl, rotr, u32le, word_table};
+use crate::tables::{byte_of, byte_table, consts16, put_u32le, rotl, rotr, u32le, word_table};
 
 fn expand_schedule(words: &mut [i32; 64]) {
     for i in 16..64 {
@@ -113,7 +113,7 @@ fn gen_table(ctx: &mut [u8], one: &[u8]) {
     ];
     let c_final = consts16(0x1a5d80);
     let c_out = consts16(0x1a3170);
-    let blob = &crate::adi_tables::TABLES[..0xc00];
+    let blob = &crate::tables::TABLES[..0xc00];
     let mut buf = [0u8; 0x190];
     let mut cv0 = 0x303d36a2;
     let mut cv1 = 0xeee34595u32 as i32;
@@ -845,7 +845,7 @@ fn gen_otp_ios(gen: u32, one: &[u8], two: &[u8]) -> [u8; 16] {
         l3dw = std::array::from_fn(|i| previous[i] ^ u32le(c1700, 4 * i));
     }
 
-    let vb = crate::adi_tables::raw(0x2682c0, 0x600);
+    let vb = crate::tables::raw(0x2682c0, 0x600);
     let c4440 = consts16(0x1a4440);
     let mut sadj = [0u8; 208];
     for i in 0..208 {
@@ -895,9 +895,9 @@ fn gen_otp_ios(gen: u32, one: &[u8], two: &[u8]) -> [u8; 16] {
 
     let ks1 = [0x26bbe0, 0x26c7e0, 0x26c3e0, 0x26bfe0];
     let ks2 = [0x26abe0, 0x26afe0, 0x26b3e0, 0x26b7e0];
-    let first_mask = crate::adi_tables::raw(0x268980, 96);
-    let second_mask = crate::adi_tables::raw(0x268920, 96);
-    let final_mask = crate::adi_tables::raw(0x2688c0, 96);
+    let first_mask = crate::tables::raw(0x268980, 96);
+    let second_mask = crate::tables::raw(0x268920, 96);
+    let final_mask = crate::tables::raw(0x2688c0, 96);
     let mut keys = [0i32; 24];
     for i in 0..24 {
         let mut x = u32le(&ctx, 0x200 + 4 * i) ^ u32le(first_mask, 4 * i);

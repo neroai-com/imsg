@@ -4,18 +4,18 @@
 //! `tests/fixtures/nac/direct_sign.json`, covering body-derived masks, tables,
 //! and the 30-run tail.
 
-use crate::error::{IMessageError, Result};
+use crate::{NacError, Result};
 use num_bigint::BigUint;
 
-fn sign_err(msg: impl Into<String>) -> IMessageError {
-    IMessageError::Crypto(format!("nac sign: {}", msg.into()))
+fn sign_err(msg: impl Into<String>) -> NacError {
+    NacError::Crypto(format!("nac sign: {}", msg.into()))
 }
 
-const IMG0: &[u8] = include_bytes!("nacclean/nac_sign_tables0.bin");
-const IMG1: &[u8] = include_bytes!("nacclean/nac_sign_tables1.bin");
-const P_PROG: &[u8] = include_bytes!("nacclean/nac_p_prog.bin");
-const P_CONSTS: &[u8] = include_bytes!("nacclean/nac_p_consts.bin");
-const NAC_INIT_TABLES: &[u8] = include_bytes!("nacclean/nac_init_tables.bin");
+const IMG0: &[u8] = include_bytes!("../assets/nac_sign_tables0.bin");
+const IMG1: &[u8] = include_bytes!("../assets/nac_sign_tables1.bin");
+const P_PROG: &[u8] = include_bytes!("../assets/nac_p_prog.bin");
+const P_CONSTS: &[u8] = include_bytes!("../assets/nac_p_consts.bin");
+const NAC_INIT_TABLES: &[u8] = include_bytes!("../assets/nac_init_tables.bin");
 const FMASK: [i32; 4] = [0xec, 0xed, 0xee, 0xff];
 const XR14: [usize; 9] = [0, 1, 1, 2, 2, 2, 5, 3, 3];
 const LOOP: [[usize; 3]; 12] = [
@@ -1131,7 +1131,7 @@ mod tests {
         let vd = mint_v7(&attestation, client, &session, &pad, &rand, &body).unwrap();
         assert_eq!(vd.len(), 597);
         assert_eq!(vd[0], 2);
-        let parsed = crate::nac_v7::parse_validation_v7(&vd).unwrap();
+        let parsed = crate::v7::parse_validation_v7(&vd).unwrap();
         assert_eq!(parsed.random, rand);
         assert_eq!(parsed.client_info, std::str::from_utf8(client).unwrap());
         assert_eq!(parsed.attestation.identifier, &attestation[..20]);

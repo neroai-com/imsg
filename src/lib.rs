@@ -18,11 +18,13 @@ pub mod anisette;
 #[cfg(not(feature = "adi-wasm"))]
 pub mod nac;
 #[cfg(not(feature = "adi-wasm"))]
-pub mod nac_direct;
+pub use apple_nac;
 #[cfg(not(feature = "adi-wasm"))]
-pub mod nac_sign_direct;
+pub use apple_nac::direct as nac_direct;
 #[cfg(not(feature = "adi-wasm"))]
-pub mod nac_v7;
+pub use apple_nac::sign as nac_sign_direct;
+#[cfg(not(feature = "adi-wasm"))]
+pub use apple_nac::v7 as nac_v7;
 #[cfg(not(feature = "adi-wasm"))]
 pub mod client;
 #[cfg(not(feature = "adi-wasm"))]
@@ -42,12 +44,13 @@ pub use ids::{
 };
 #[cfg(not(feature = "adi-wasm"))]
 pub use messages::{IMMessage, Messenger, MinEncryption, PeerCapabilities, ReceivedEvent};
-mod adi_tables;
-pub mod adi_otp_direct;
-pub mod adi_provision_direct;
+pub use apple_adi;
+pub use apple_adi::otp as adi_otp_direct;
+pub use apple_adi::provision as adi_provision_direct;
+#[cfg(not(feature = "adi-wasm"))]
 pub mod nacclean;
 #[cfg(feature = "adi-wasm")]
-pub mod wasm_api;
+pub use apple_adi::wasm as wasm_api;
 #[cfg(not(feature = "adi-wasm"))]
 pub mod grandslam;
 #[cfg(not(feature = "adi-wasm"))]
