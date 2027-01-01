@@ -940,6 +940,7 @@ fn cmd_doctor(dir: &Path) -> Result<i32> {
 }
 
 fn cmd_setup(dir: &Path) -> Result<()> {
+    use std::io::IsTerminal;
     println!("imsg {} guided setup", VERSION);
     println!("State directory: {}", dir.display());
     println!();
@@ -961,7 +962,7 @@ fn cmd_setup(dir: &Path) -> Result<()> {
         if reuse.eq_ignore_ascii_case("n") || reuse.eq_ignore_ascii_case("no") {
             let email = prompt_line("Apple ID email: ")?;
             let password = prompt_password("Apple ID password: ")?;
-            write_operator_approval(dir, ApprovalAction::Relogin, &hardware_serial(dir))?;
+            mint_setup_relogin_approval(dir, std::io::stdin().is_terminal())?;
             setup_login_flow(dir, &email, &password, &mut cfg)?;
         }
     } else {
@@ -1704,6 +1705,28 @@ fn record_renew_attempt(dir: &Path) -> Result<()> {
     ledger.save(dir)
 }
 
+/// Record a refused renewal without consuming a per-serial registration slot.
+fn record_renew_refusal(dir: &Path) -> Result<()> {
+    let mut ledger = load_guard_ledger(dir)?;
+    ledger.record_renew_refusal(&hardware_serial(dir), now_unix_secs());
+    ledger.save(dir)
+}
+
+fn require_approval_terminal(stdin_is_terminal: bool) -> Result<()> {
+    if stdin_is_terminal {
+        return Ok(());
+    }
+    Err(IMessageError::Auth(
+        "approval files require an interactive terminal; automation cannot mint them. Run `imsg approve relogin` on a terminal"
+            .into(),
+    ))
+}
+
+fn mint_setup_relogin_approval(dir: &Path, stdin_is_terminal: bool) -> Result<()> {
+    require_approval_terminal(stdin_is_terminal)?;
+    write_operator_approval(dir, ApprovalAction::Relogin, &hardware_serial(dir))
+}
+
 fn guard_register_attempt(dir: &Path, operator_force: bool) -> Result<()> {
     refuse_retired_override_env()?;
     let serial = hardware_serial(dir);
@@ -1751,12 +1774,7 @@ fn record_register_success(dir: &Path) -> Result<()> {
 
 fn cmd_approve(dir: &Path, action_name: &str) -> Result<()> {
     use std::io::IsTerminal;
-    if !std::io::stdin().is_terminal() {
-        return Err(IMessageError::Auth(
-            "imsg approve requires an interactive terminal; automation cannot mint approval files"
-                .into(),
-        ));
-    }
+    require_approval_terminal(std::io::stdin().is_terminal())?;
     let action = ApprovalAction::parse(action_name)?;
     write_operator_approval(dir, action, &hardware_serial(dir))?;
     println!(
@@ -1976,14 +1994,14 @@ fn renew_registration_inner(
     refresh_required: bool,
 ) -> Result<()> {
     if !dir.join("ids_cert.der").exists() {
-        record_renew_attempt(dir)?;
+        record_renew_refusal(dir)?;
         return Err(IMessageError::Ids(
             "auto-renew refused: no existing ids_cert.der; renewal cannot perform a fresh registration"
                 .into(),
         ));
     }
     if !refresh_required && !cert_in_renewal_window(dir) {
-        record_renew_attempt(dir)?;
+        record_renew_refusal(dir)?;
         return Err(IMessageError::Ids(
             "auto-renew refused: ids_cert.der is outside the 7-day renewal window and the server did not request a refresh"
                 .into(),
@@ -2117,7 +2135,7 @@ fn run_listen_auto_renew(
     }
 
     let refuse = |dir: &Path, stopped: &mut bool, message: &str| -> Result<AutoRenewStep> {
-        record_renew_attempt(dir)?;
+        record_renew_refusal(dir)?;
         record_register_failure(dir)?;
         *stopped = true;
         Ok(AutoRenewStep {
@@ -2145,7 +2163,7 @@ fn run_listen_auto_renew(
     }
 
     if let Err(err) = guard_renew_attempt(dir) {
-        record_renew_attempt(dir)?;
+        record_renew_refusal(dir)?;
         record_register_failure(dir)?;
         *stopped = true;
         return Ok(AutoRenewStep {
@@ -2280,7 +2298,7 @@ fn perform_ids_register(
         // consumes a force or slot-cap approval and never escalates to --force.
         if !external_ledger {
             if let Err(err) = guard_renew_attempt(dir) {
-                record_renew_attempt(dir)?;
+                record_renew_refusal(dir)?;
                 return Err(err);
             }
             record_renew_attempt(dir)?;
@@ -5851,6 +5869,18 @@ mod tests {
         assert!(!step.renewed && stopped);
         assert_eq!(stub.renew_calls, 0);
         assert!(step.alert.as_deref().unwrap_or("").contains("renewal_due"));
+        let ledger = AttemptLedger::load(&dir).unwrap();
+        assert!(
+            ledger
+                .register
+                .attempts_by_serial
+                .get("default")
+                .map(Vec::len)
+                .unwrap_or(0)
+                == 0,
+            "outside-window refusal must not consume a slot"
+        );
+        assert!(!ledger.register.renew_attempts_by_serial["default"].is_empty());
         let _ = std::fs::remove_dir_all(&dir);
 
         // c. RegistrationRefreshRequired uses the renew path only.
@@ -5912,7 +5942,31 @@ mod tests {
         assert!(step.alert.as_deref().unwrap_or("").contains("renewal_due"));
         let ledger = AttemptLedger::load(&dir).unwrap();
         assert!(!ledger.register.renew_attempts_by_serial["default"].is_empty());
+        assert_eq!(
+            ledger
+                .register
+                .attempts_by_serial
+                .get("default")
+                .map(Vec::len)
+                .unwrap_or(0),
+            0,
+            "missing-cert refusal must not consume a slot"
+        );
         assert_eq!(ledger.register.consecutive_failures, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn setup_relogin_approval_requires_a_terminal() {
+        let dir = temp_cli_dir("imsg-setup-approval-tty");
+        let err = mint_setup_relogin_approval(&dir, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("imsg approve relogin"), "{err}");
+        assert!(
+            !dir.join("approval-relogin.json").exists(),
+            "non-terminal setup must not mint an approval file"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

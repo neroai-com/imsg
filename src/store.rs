@@ -935,6 +935,11 @@ impl AttemptLedger {
     /// Record a renewal attempt. The attempt also occupies a per-serial slot.
     pub fn record_renew_attempt(&mut self, serial: &str, now_s: u64) {
         self.record_register_attempt(serial, now_s);
+        self.record_renew_refusal(serial, now_s);
+    }
+
+    /// Record a refused renewal. This is an event only and does not consume a slot.
+    pub fn record_renew_refusal(&mut self, serial: &str, now_s: u64) {
         let key = if serial.trim().is_empty() {
             "default".to_string()
         } else {

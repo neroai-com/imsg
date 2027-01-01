@@ -6,8 +6,11 @@
     mkdir -p ~/Library/LaunchAgents ~/Library/Logs/imsg ~/.local/share/imsg/downloads
     chmod 0700 ~/Library/Logs/imsg
     cp deploy/com.ehmo.imsg.plist ~/Library/LaunchAgents/
-    # launchd does not expand ~. Replace YOUR_USERNAME with the account name
-    # so logs land in ~/Library/Logs/imsg/ (mode 0700), never /tmp.
+    # launchd does not expand ~. YOUR_USERNAME must be replaced with the
+    # account name before load, or install with:
+    #   sed "s|/Users/YOUR_USERNAME|$HOME|g" deploy/com.ehmo.imsg.plist \
+    #     > ~/Library/LaunchAgents/com.ehmo.imsg.plist
+    # Logs then land in ~/Library/Logs/imsg/ (mode 0700), never /tmp.
     # Edit /usr/local/bin/imsg (or /opt/homebrew/bin/imsg) if needed.
     launchctl load -w ~/Library/LaunchAgents/com.ehmo.imsg.plist
 -->
