@@ -18,6 +18,7 @@ All notable changes to `imsg` are documented in this file.
 ### Added
 
 - `imsgd` account daemon (`bins/imsgd`): one process per state directory, `StateDirLock`, Unix-socket JSON-RPC, peer-uid authentication, redacted event log, and reuse of the PR #2 attempt ledger. `imsg-mcp` (`bins/imsg-mcp`) is a stdio MCP front end with read-only tools, approval-gated sends, resources, and structured error codes. See `docs/17-imsgd-and-imsg-mcp.md`.
+- `imsgd` and `imsg-mcp` expose no force-register method. The daemon registrar trait has `renew` only. Forced registration stays on the interactive operator CLI.
 
 ## [0.2.0] - 2026-12-28
 

@@ -3,7 +3,7 @@
 use crate::approvals::ApprovalStore;
 use crate::backend::{
     client_has_valid_session, client_needs_2fa, hardware_serial, ids_cert_present,
-    read_default_handle, AccountBackend, MockBackend, ProductionBackend,
+    read_default_handle, AccountBackend, MockBackend, ProductionBackend, RenewalRegistrar,
 };
 use crate::error::{not_configured, operator_cli, DaemonError, Result};
 use crate::eventlog::EventLog;
@@ -51,6 +51,7 @@ struct Inner {
     events: EventLog,
     approvals: ApprovalStore,
     backend: Box<dyn AccountBackend>,
+    renewal: Box<dyn RenewalRegistrar>,
     blocked: bool,
 }
 
@@ -82,11 +83,15 @@ impl Daemon {
         let store = LocalStore::open(&config.state_dir)
             .map_err(|e| DaemonError::new("IMSG_NOT_CONFIGURED", e.to_string(), false))?;
         let events = EventLog::open(&config.state_dir)?;
-        let backend: Box<dyn AccountBackend> = if config.mock {
-            Box::new(MockBackend::new())
-        } else {
-            Box::new(ProductionBackend::new())
-        };
+        let (backend, renewal): (Box<dyn AccountBackend>, Box<dyn RenewalRegistrar>) =
+            if config.mock {
+                (Box::new(MockBackend::new()), Box::new(MockBackend::new()))
+            } else {
+                (
+                    Box::new(ProductionBackend::new()),
+                    Box::new(ProductionBackend::new()),
+                )
+            };
         Ok(Self {
             state_dir: config.state_dir,
             runtime_dir: config.runtime_dir,
@@ -97,6 +102,7 @@ impl Daemon {
                 events,
                 approvals: ApprovalStore::default(),
                 backend,
+                renewal,
                 blocked: false,
             })),
             stop: Arc::new(AtomicBool::new(false)),
@@ -198,13 +204,6 @@ impl Daemon {
         self.inner
             .lock()
             .map(|g| g.backend.register_calls())
-            .unwrap_or(0)
-    }
-
-    pub fn mock_force_register_calls(&self) -> usize {
-        self.inner
-            .lock()
-            .map(|g| g.backend.force_register_calls())
             .unwrap_or(0)
     }
 
@@ -332,11 +331,10 @@ fn dispatch(
         "operator.login" => operator_login(inner, state_dir, &params, operator_channel),
         "operator.register" => operator_register(inner, state_dir, &params, operator_channel),
         "operator.twofa" => operator_twofa(inner, state_dir, operator_channel),
-        "operator.register_force"
-        | "operator.provision"
+        "operator.renew" => operator_renew(inner, state_dir, operator_channel),
+        "operator.provision"
         | "operator.auth_cert"
         | "operator.import_push"
-        | "operator.renew"
         | "imsg_operator_provision"
         | "imsg_operator_login_begin"
         | "imsg_operator_auth_cert"
@@ -989,10 +987,10 @@ fn operator_register(
         return Err(operator_cli("operator.register"));
     }
     refuse_retired_env()?;
-    if params.get("force").and_then(|v| v.as_bool()).unwrap_or(false) {
+    if params.get("force").is_some() {
         return Err(DaemonError::new(
             "IMSG_REGISTER_APPROVAL_REQUIRED",
-            "register --force is hard-denied to the daemon; use interactive `imsg approve register-force` and `imsg register --force` on a terminal",
+            "the daemon has no force-register path; use interactive `imsg approve register-force` and `imsg register --force` on a terminal",
             false,
         ));
     }
@@ -1029,6 +1027,13 @@ fn operator_register(
             Err(e)
         }
     }
+}
+
+fn operator_renew(inner: &mut Inner, state_dir: &Path, operator_channel: bool) -> Result<Value> {
+    if !operator_channel {
+        return Err(operator_cli("operator.renew"));
+    }
+    inner.renewal.renew(state_dir)
 }
 
 fn operator_twofa(inner: &mut Inner, state_dir: &Path, operator_channel: bool) -> Result<Value> {

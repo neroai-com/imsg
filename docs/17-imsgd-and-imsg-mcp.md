@@ -11,6 +11,7 @@ This software is licensed under **MITNC-1.0**. Section 2 excludes Anthropic, PBC
 - The daemon and MCP server never create `imsg approve` files. Only interactive `imsg approve` on a terminal writes those circuit-breaker approvals.
 - Apple ID passwords, 2FA codes, tokens, certificates, and BAA material are never tool arguments and never appear in tool output. Key Transparency is reported as `kt_verified: null`.
 - Login and `register --force` stay on the interactive CLI. MCP operator tools are not listed and are refused with a pointer to `imsg`.
+- `imsgd` and `imsg-mcp` hold no force-register method. The daemon registrar trait exposes `renew` only. Forced registration exists only on interactive `imsg register --force` after a terminal check and a single-use approval file.
 - Sends require a draft from `imsg_prepare_send` and a single-use approval bound to that draft hash. The agent cannot grant the approval.
 
 ## Build
@@ -86,7 +87,7 @@ imsgd grant-send <draft_id>
 
 ## Operator lifecycle
 
-Provision, login, 2FA, auth-cert, push import, register, renew, and `register --force` stay on the interactive `imsg` CLI. The daemon reuses the PR #2 `AttemptLedger` and refuses login/register loops, redundant registration, and force registration. Passwords are never accepted over IPC.
+Provision, login, 2FA, auth-cert, push import, register, renew, and `register --force` stay on the interactive `imsg` CLI. The daemon reuses the PR #2 `AttemptLedger` and refuses login/register loops and redundant registration. The daemon and MCP server have no force-register method and no path to `cmd_register(..., force=true)`. Passwords are never accepted over IPC.
 
 ## Resources
 

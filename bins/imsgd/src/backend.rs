@@ -18,19 +18,28 @@ pub struct SendRecord {
     pub used_5032_retry: bool,
 }
 
+/// Non-force renewal handle reachable from `imsgd`.
+///
+/// Addendum B.7: this trait has `renew` only. It has no force-register
+/// method and cannot call `cmd_register(..., force=true)`. Forced
+/// registration exists only on the interactive operator CLI.
+pub trait RenewalRegistrar: Send {
+    fn renew(&mut self, dir: &Path) -> Result<Value>;
+}
+
 /// Backend the daemon uses for courier and lifecycle operations.
+///
+/// This trait has no force-register method (Addendum B.7).
 pub trait AccountBackend: Send {
     fn courier_state(&self) -> &'static str;
     fn login_calls(&self) -> usize;
     fn register_calls(&self) -> usize;
-    fn force_register_calls(&self) -> usize;
     fn send_records(&self) -> Vec<SendRecord>;
 
     /// Attempt a login. Implementations must not retry on failure.
     fn login(&mut self, dir: &Path) -> Result<Value>;
     /// Attempt a non-force registration.
     fn register(&mut self, dir: &Path) -> Result<Value>;
-    /// Forced registration is not available on this trait (Addendum B.7).
     fn query_peer(&mut self, dir: &Path, handle: &str) -> Result<Value>;
     fn handles(&mut self, dir: &Path) -> Result<Value>;
     fn send_with_5032_retry(
@@ -48,7 +57,6 @@ pub trait AccountBackend: Send {
 pub struct MockBackend {
     login_calls: AtomicUsize,
     register_calls: AtomicUsize,
-    force_register_calls: AtomicUsize,
     sends: Mutex<Vec<SendRecord>>,
     courier: &'static str,
 }
@@ -58,7 +66,6 @@ impl Default for MockBackend {
         Self {
             login_calls: AtomicUsize::new(0),
             register_calls: AtomicUsize::new(0),
-            force_register_calls: AtomicUsize::new(0),
             sends: Mutex::new(Vec::new()),
             courier: "offline",
         }
@@ -80,9 +87,6 @@ impl AccountBackend for MockBackend {
     }
     fn register_calls(&self) -> usize {
         self.register_calls.load(Ordering::SeqCst)
-    }
-    fn force_register_calls(&self) -> usize {
-        self.force_register_calls.load(Ordering::SeqCst)
     }
     fn send_records(&self) -> Vec<SendRecord> {
         self.sends.lock().map(|g| g.clone()).unwrap_or_default()
@@ -174,6 +178,15 @@ impl AccountBackend for MockBackend {
     }
 }
 
+impl RenewalRegistrar for MockBackend {
+    fn renew(&mut self, dir: &Path) -> Result<Value> {
+        if !ids_cert_present(dir) {
+            return Err(not_configured("ids_cert.der missing; mock renew cannot register a fresh identity"));
+        }
+        Ok(json!({"renewed": true, "force": false}))
+    }
+}
+
 /// Production backend. Lifecycle login/register stay on the interactive CLI
 /// because passwords and 2FA codes must never arrive as IPC arguments.
 pub struct ProductionBackend {
@@ -200,9 +213,6 @@ impl AccountBackend for ProductionBackend {
         0
     }
     fn register_calls(&self) -> usize {
-        0
-    }
-    fn force_register_calls(&self) -> usize {
         0
     }
     fn send_records(&self) -> Vec<SendRecord> {
@@ -295,6 +305,17 @@ impl AccountBackend for ProductionBackend {
     fn verify_loopback(&mut self, dir: &Path) -> Result<Value> {
         self.send_with_5032_retry(dir, &[], "loopback")?;
         unreachable!()
+    }
+}
+
+impl RenewalRegistrar for ProductionBackend {
+    fn renew(&mut self, _dir: &Path) -> Result<Value> {
+        Err(DaemonError::new(
+            "IMSG_INVALID_ARGUMENT",
+            "renew is operator-only; run interactive `imsg` renewal. The daemon registrar has no force-register method",
+            false,
+        )
+        .operator_action("imsg listen --auto-renew"))
     }
 }
 

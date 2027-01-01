@@ -62,6 +62,45 @@ fn initialize_and_tools_list_hide_operator_tools() {
     assert!(names.contains(&"imsg_doctor".into()));
     assert!(names.contains(&"imsg_prepare_send".into()));
     assert!(!names.iter().any(|n| n.contains("operator")));
+    assert!(!names.iter().any(|n| n.contains("force") || n.contains("register")));
+}
+
+#[test]
+fn mcp_cannot_reach_a_force_register_path() {
+    let state = temp_state();
+    let daemon = start_mock(&state);
+    let tools = call(&daemon.socket_path, 9, "tools/list", json!({}));
+    let names: Vec<String> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_string())
+        .collect();
+    assert!(!names.iter().any(|n| n.contains("force") || n.contains("register")));
+
+    for name in [
+        "imsg_operator_register",
+        "imsg_operator_register_force",
+        "imsg_register_force",
+        "register_force",
+        "imsg_register",
+    ] {
+        let resp = call(
+            &daemon.socket_path,
+            10,
+            "tools/call",
+            json!({"name": name, "arguments": {"force": true}}),
+        );
+        assert_eq!(resp["result"]["isError"], true, "{name}: {resp}");
+        let msg = resp["result"]["structuredContent"]["message"]
+            .as_str()
+            .or_else(|| resp["result"]["content"][0]["text"].as_str())
+            .unwrap_or("");
+        assert!(
+            msg.contains("interactive") || msg.contains("unknown tool") || msg.contains("operator-only"),
+            "{name}: {msg}"
+        );
+    }
 }
 
 #[test]

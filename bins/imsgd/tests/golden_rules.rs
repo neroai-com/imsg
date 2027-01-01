@@ -109,23 +109,61 @@ fn register_loop_is_refused_through_the_daemon() {
     let err = daemon.call("operator.register", json!({})).unwrap_err();
     assert_eq!(err.body.code, "IMSG_REGISTER_REFUSED_REDUNDANT");
     assert_eq!(daemon.mock_register_calls(), 1);
-    assert_eq!(daemon.mock_force_register_calls(), 0);
 }
 
 #[test]
-fn force_register_is_hard_denied() {
+fn daemon_cannot_reach_a_force_register_path() {
     let state = temp_state();
     seed_ledger(&state);
     let daemon = start_mock(&state);
+    let before = daemon.mock_register_calls();
+
     let err = daemon
         .call("operator.register", json!({"force": true}))
         .unwrap_err();
     assert_eq!(err.body.code, "IMSG_REGISTER_APPROVAL_REQUIRED");
-    let err = daemon
-        .call("operator.register_force", json!({}))
-        .unwrap_err();
-    assert!(err.body.message.contains("interactive"));
-    assert_eq!(daemon.mock_force_register_calls(), 0);
+
+    for method in [
+        "operator.register_force",
+        "register_force",
+        "register.force",
+        "imsg_operator_register_force",
+        "cmd_register",
+    ] {
+        let err = daemon.call(method, json!({"force": true})).unwrap_err();
+        assert!(
+            err.body.message.contains("unknown method")
+                || err.body.message.contains("operator-only")
+                || err.body.message.contains("force"),
+            "{method}: {}",
+            err.body.message
+        );
+        let sock_err = rpc_call(&daemon.socket_path, method, json!({"force": true})).unwrap_err();
+        assert!(
+            sock_err.body.message.contains("unknown method")
+                || sock_err.body.message.contains("operator-only")
+                || sock_err.body.message.contains("force"),
+            "socket {method}: {}",
+            sock_err.body.message
+        );
+    }
+
+    let sock_force = rpc_call(
+        &daemon.socket_path,
+        "operator.register",
+        json!({"force": true}),
+    )
+    .unwrap_err();
+    assert!(
+        sock_force.body.message.contains("operator-only")
+            || sock_force.body.code == "IMSG_REGISTER_APPROVAL_REQUIRED"
+    );
+
+    assert_eq!(daemon.mock_register_calls(), before);
+
+    let renewed = daemon.call("operator.renew", json!({})).unwrap_err();
+    assert_eq!(renewed.body.code, "IMSG_NOT_CONFIGURED");
+    assert_eq!(daemon.mock_register_calls(), before);
 }
 
 #[test]
