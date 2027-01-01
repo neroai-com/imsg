@@ -47,8 +47,8 @@ pub struct ApprovalStore {
 }
 
 impl ApprovalStore {
-    pub fn prepare(&mut self, action: &str, payload: Value, preview: Value) -> Draft {
-        let draft_id = new_id("draft");
+    pub fn prepare(&mut self, action: &str, payload: Value, preview: Value) -> Result<Draft> {
+        let draft_id = new_id("draft")?;
         let draft_hash = hash_draft(action, &payload);
         let draft = Draft {
             draft_id: draft_id.clone(),
@@ -59,7 +59,7 @@ impl ApprovalStore {
             expires_at: unix_now_secs().saturating_add(DRAFT_TTL_SECS),
         };
         self.drafts.insert(draft_id, draft.clone());
-        draft
+        Ok(draft)
     }
 
     pub fn get_draft(&self, draft_id: &str) -> Result<&Draft> {
@@ -108,7 +108,7 @@ impl ApprovalStore {
                 DaemonError::new("IMSG_APPROVAL_INVALID", "granted approval missing id", false)
             });
         }
-        let approval_id = new_id("appr");
+        let approval_id = new_id("appr")?;
         pending.granted = true;
         pending.approval_id = Some(approval_id.clone());
         self.granted.insert(
@@ -178,15 +178,16 @@ pub fn hash_draft(action: &str, payload: &Value) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-fn new_id(prefix: &str) -> String {
+fn new_id(prefix: &str) -> Result<String> {
     let mut bytes = [0u8; 16];
-    // uuid-quality randomness from the OS via getrandom in sha2's ecosystem;
-    // fall back to time+counter if the read fails.
-    if getrandom(&mut bytes).is_err() {
-        let now = unix_now_secs().to_le_bytes();
-        bytes[..8].copy_from_slice(&now);
-    }
-    format!("{prefix}-{}", hex::encode(bytes))
+    getrandom(&mut bytes).map_err(|e| {
+        DaemonError::new(
+            "IMSG_INVALID_ARGUMENT",
+            format!("OS randomness unavailable: {e}"),
+            false,
+        )
+    })?;
+    Ok(format!("{prefix}-{}", hex::encode(bytes)))
 }
 
 fn getrandom(buf: &mut [u8]) -> std::io::Result<()> {
@@ -203,7 +204,9 @@ mod tests {
     fn approval_is_single_use_and_hash_bound() {
         let mut store = ApprovalStore::default();
         let payload = json!({"to": ["mailto:a@example.com"], "text": "hi"});
-        let draft = store.prepare("send_message", payload.clone(), json!({"text": "hi"}));
+        let draft = store
+            .prepare("send_message", payload.clone(), json!({"text": "hi"}))
+            .unwrap();
         store.request(&draft.draft_id).unwrap();
         let id = store.grant(&draft.draft_id).unwrap();
         store
@@ -214,7 +217,9 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.body.code, "IMSG_APPROVAL_INVALID");
         let other = json!({"to": ["mailto:a@example.com"], "text": "other"});
-        let draft2 = store.prepare("send_message", payload.clone(), json!({}));
+        let draft2 = store
+            .prepare("send_message", payload.clone(), json!({}))
+            .unwrap();
         store.request(&draft2.draft_id).unwrap();
         let id2 = store.grant(&draft2.draft_id).unwrap();
         let err = store

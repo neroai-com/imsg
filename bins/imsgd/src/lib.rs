@@ -15,5 +15,5 @@ pub mod redact;
 pub mod tty;
 
 pub use backend::RenewalRegistrar;
-pub use daemon::{rpc_call, write_send_grant_file, write_send_grant_file_unchecked, Daemon, DaemonConfig};
+pub use daemon::{rpc_call, write_send_grant_file, Daemon, DaemonConfig};
 pub use error::{DaemonError, ErrorBody};

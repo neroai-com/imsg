@@ -1,6 +1,6 @@
 //! Offline golden-rule tests for `imsgd`. No Apple endpoints.
 
-use imsgd::daemon::{rpc_call, write_send_grant_file_unchecked, Daemon, DaemonConfig};
+use imsgd::daemon::{rpc_call, Daemon, DaemonConfig};
 use imsgd::peercred::authorize_uids;
 use imsgd::redact::secret_keys_in;
 use serde_json::{json, Value};
@@ -30,6 +30,20 @@ fn start_mock(state: &Path) -> Daemon {
     daemon.serve_background();
     std::thread::sleep(std::time::Duration::from_millis(50));
     daemon
+}
+
+fn write_send_grant_fixture(state: &Path, draft_id: &str) {
+    let body = json!({
+        "draft_id": draft_id,
+        "expires_at": std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .saturating_add(600),
+    });
+    let path = state.join("imsgd-send-grant.json");
+    std::fs::write(&path, serde_json::to_vec(&body).unwrap()).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
 }
 
 fn seed_ledger(state: &Path) {
@@ -277,10 +291,27 @@ fn assert_crate_src_has_no_forbidden_ids(crate_src: &Path) {
 
 #[test]
 fn daemon_and_mcp_sources_do_not_reference_approval_writers_or_force_register() {
-    let imsgd_src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mcp_src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../imsg-mcp/src");
-    assert_crate_src_has_no_forbidden_ids(&imsgd_src);
-    assert_crate_src_has_no_forbidden_ids(&mcp_src);
+    let imsgd_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mcp_root = imsgd_root.join("../imsg-mcp");
+    assert_crate_src_has_no_forbidden_ids(&imsgd_root.join("src"));
+    assert_crate_src_has_no_forbidden_ids(&mcp_root.join("src"));
+    assert_build_rs_has_no_forbidden_ids(&imsgd_root);
+    assert_build_rs_has_no_forbidden_ids(&mcp_root);
+}
+
+fn assert_build_rs_has_no_forbidden_ids(crate_root: &Path) {
+    let path = crate_root.join("build.rs");
+    if !path.exists() {
+        return;
+    }
+    let text = std::fs::read_to_string(&path).unwrap();
+    for id in FORBIDDEN_SOURCE_IDS {
+        assert!(
+            !text.contains(id),
+            "{} references forbidden identifier {id}",
+            path.display()
+        );
+    }
 }
 
 #[test]
@@ -445,7 +476,7 @@ fn socket_grant_requires_operator_file() {
     )
     .unwrap_err();
     assert_eq!(err.body.code, "IMSG_APPROVAL_REQUIRED");
-    write_send_grant_file_unchecked(&state, draft_id).unwrap();
+    write_send_grant_fixture(&state, draft_id);
     let granted = rpc_call(
         &daemon.socket_path,
         "operator.grant_send",
@@ -567,4 +598,109 @@ fn permissive_secret_file_fails_start() {
         Ok(_) => panic!("group/other-readable secret file must fail daemon start"),
         Err(err) => assert!(err.body.message.contains("group/other")),
     }
+}
+
+#[test]
+fn grant_send_refuses_non_tty_stdin_and_succeeds_on_a_pty() {
+    use std::io::IsTerminal;
+    use std::process::{Command, Stdio};
+
+    let state = temp_state();
+    seed_registered(&state);
+    let daemon = start_mock(&state);
+    let draft = rpc_call(
+        &daemon.socket_path,
+        "prepare_send",
+        json!({"to": ["tel:+15550100"], "text": "grant"}),
+    )
+    .unwrap();
+    let draft_id = draft["draft_id"].as_str().unwrap().to_string();
+    rpc_call(
+        &daemon.socket_path,
+        "request_approval",
+        json!({"draft_id": draft_id}),
+    )
+    .unwrap();
+
+    let refused = Command::new(env!("CARGO_BIN_EXE_imsgd"))
+        .args(["grant-send", &draft_id])
+        .env("IMSG_STATE_DIR", &state)
+        .env("IMSG_RUNTIME_DIR", state.join("run"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("grant-send without a terminal");
+    assert!(
+        !refused.status.success(),
+        "grant-send must refuse non-TTY stdin: {refused:?}"
+    );
+    let err = String::from_utf8_lossy(&refused.stderr);
+    assert!(err.contains("terminal"), "{err}");
+    assert!(!state.join("imsgd-send-grant.json").exists());
+
+    let (master, slave) = open_pty_pair();
+    assert!(slave.is_terminal());
+    let granted = Command::new(env!("CARGO_BIN_EXE_imsgd"))
+        .args(["grant-send", &draft_id])
+        .env("IMSG_STATE_DIR", &state)
+        .env("IMSG_RUNTIME_DIR", state.join("run"))
+        .stdin(slave)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("grant-send under pty");
+    let _master = master;
+    assert!(
+        granted.status.success(),
+        "grant-send must succeed on a pty: stdout={} stderr={}",
+        String::from_utf8_lossy(&granted.stdout),
+        String::from_utf8_lossy(&granted.stderr)
+    );
+    let out = String::from_utf8_lossy(&granted.stdout);
+    assert!(out.contains("approval_id"), "{out}");
+}
+
+#[test]
+fn attachment_draft_hash_covers_file_bytes() {
+    let state = temp_state();
+    seed_registered(&state);
+    let outbox = state.join("outbox");
+    std::fs::create_dir_all(&outbox).unwrap();
+    std::fs::set_permissions(&outbox, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let file = outbox.join("note.txt");
+    std::fs::write(&file, b"first-bytes").unwrap();
+    let daemon = start_mock(&state);
+    let draft = daemon
+        .call(
+            "prepare_send",
+            json!({
+                "action": "send_attachment",
+                "to": ["alice@example.com"],
+                "file_ref": "note.txt",
+                "caption": "n"
+            }),
+        )
+        .unwrap();
+    let draft_id = draft["draft_id"].as_str().unwrap().to_string();
+    daemon
+        .call("request_approval", json!({"draft_id": draft_id}))
+        .unwrap();
+    let granted = daemon
+        .call("operator.grant_send", json!({"draft_id": draft_id}))
+        .unwrap();
+    let approval_id = granted["approval_id"].as_str().unwrap().to_string();
+    std::fs::write(&file, b"changed-bytes").unwrap();
+    let err = daemon
+        .call(
+            "send_attachment",
+            json!({
+                "to": ["alice@example.com"],
+                "file_ref": "note.txt",
+                "caption": "n",
+                "approval_id": approval_id
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(err.body.code, "IMSG_APPROVAL_INVALID");
 }

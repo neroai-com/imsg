@@ -14,7 +14,7 @@ use std::io::IsTerminal;
 /// process joins the parent group and retries `setsid()`. Stdin is always
 /// redirected to `/dev/null` afterwards so `stdin().is_terminal()` is false.
 pub fn detach_stdin_from_terminal() -> std::io::Result<()> {
-    start_new_session();
+    start_new_session()?;
     let null = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -28,14 +28,16 @@ pub fn detach_stdin_from_terminal() -> std::io::Result<()> {
     Ok(())
 }
 
-fn start_new_session() {
+fn start_new_session() -> std::io::Result<()> {
     if rustix::process::setsid().is_ok() {
-        return;
+        return Ok(());
     }
-    if let Some(parent) = rustix::process::getppid() {
-        let _ = rustix::process::setpgid(None, Some(parent));
-    }
-    let _ = rustix::process::setsid();
+    let parent = rustix::process::getppid().ok_or_else(|| {
+        std::io::Error::other("setsid failed and parent pid is unavailable")
+    })?;
+    rustix::process::setpgid(None, Some(parent)).map_err(std::io::Error::from)?;
+    rustix::process::setsid().map_err(std::io::Error::from)?;
+    Ok(())
 }
 
 /// True when this process stdin is a terminal.

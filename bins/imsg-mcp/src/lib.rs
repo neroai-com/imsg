@@ -8,10 +8,11 @@ use imsgd::daemon::rpc_call;
 use imsgd::paths::{resolve_runtime_dir, resolve_state_dir, socket_path};
 use imsgd::redact::{scrub, secret_keys_in};
 use serde_json::{json, Value};
-use std::io::{BufRead, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 
 const PROTOCOL: &str = "2024-11-05";
+const MAX_LINE: usize = 1024 * 1024;
 
 const LICENSE_TEXT: &str = include_str!("../LICENSE");
 const NOTICE_TEXT: &str = include_str!("../NOTICE");
@@ -56,12 +57,22 @@ pub fn run_stdio() -> std::io::Result<()> {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     let socket = daemon_socket().unwrap_or_else(|_| PathBuf::from("imsgd.sock"));
-    for line in stdin.lock().lines() {
-        let line = line?;
+    let mut reader = BufReader::new(stdin.lock());
+    loop {
+        let mut line = String::new();
+        let n = (&mut reader)
+            .take((MAX_LINE as u64).saturating_add(1))
+            .read_line(&mut line)?;
+        if n == 0 {
+            break;
+        }
+        if line.len() > MAX_LINE {
+            return Err(std::io::Error::other("request too large"));
+        }
         if line.trim().is_empty() {
             continue;
         }
-        if let Some(resp) = handle_line(&socket, &line) {
+        if let Some(resp) = handle_line(&socket, line.trim()) {
             writeln!(stdout, "{resp}")?;
             stdout.flush()?;
         }

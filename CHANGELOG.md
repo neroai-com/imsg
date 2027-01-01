@@ -19,7 +19,7 @@ All notable changes to `imsg` are documented in this file.
 
 - `imsgd` account daemon (`bins/imsgd`): one process per state directory, `StateDirLock`, Unix-socket JSON-RPC, peer-uid authentication, redacted event log, and reuse of the PR #2 attempt ledger. `imsg-mcp` (`bins/imsg-mcp`) is a stdio MCP front end with read-only tools, approval-gated sends, resources, and structured error codes. See `docs/17-imsgd-and-imsg-mcp.md`.
 - `imsgd` and `imsg-mcp` expose no force-register method. The daemon registrar trait has `renew` only. Forced registration stays on the interactive operator CLI.
-- `imsgd` and `imsg-mcp` never call, wrap, or re-export `imsg` approval-writing functions and never create `imsg approve` files. A golden-rule source scan fails if either crate's `src/` mentions the CLI approval writers or force-register entry points.
+- `imsgd` and `imsg-mcp` never call, wrap, or re-export `imsg` approval-writing functions and never create `imsg approve` files. A golden-rule source scan fails if either crate's `src/` or `build.rs` mentions the CLI approval writers or force-register entry points. Send-grant files are consumed with the same nofollow, mode, owner, expiry-cap, and rename-then-unlink checks as operator approvals.
 - Daemon start calls `setsid()` and redirects stdin to `/dev/null` so `is_terminal()` is false. `imsg-mcp` refuses to start when stdin is a terminal, because stdio MCP must keep the JSON-RPC pipe.
 
 ## [0.2.0] - 2026-12-28
