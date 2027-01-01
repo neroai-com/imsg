@@ -1774,7 +1774,15 @@ fn record_register_success(dir: &Path) -> Result<()> {
 
 fn cmd_approve(dir: &Path, action_name: &str) -> Result<()> {
     use std::io::IsTerminal;
-    require_approval_terminal(std::io::stdin().is_terminal())?;
+    cmd_approve_with_terminal(dir, action_name, || std::io::stdin().is_terminal())
+}
+
+fn cmd_approve_with_terminal(
+    dir: &Path,
+    action_name: &str,
+    is_terminal: impl Fn() -> bool,
+) -> Result<()> {
+    require_approval_terminal(is_terminal())?;
     let action = ApprovalAction::parse(action_name)?;
     write_operator_approval(dir, action, &hardware_serial(dir))?;
     println!(
@@ -2036,12 +2044,9 @@ struct RegisterFlags {
 /// Registration seam used by `listen --auto-renew`.
 ///
 /// Production calls the real non-force renewal. Tests substitute a stub.
-/// Auto-renew must call [`Registrar::renew`] only; [`Registrar::register_force`]
-/// exists so a mistaken escalation is observable.
+/// The trait has no force-registration method, so auto-renew cannot escalate.
 trait Registrar {
     fn renew(&mut self, req: &RenewRequest<'_>) -> Result<RenewalSignal>;
-    #[allow(dead_code)]
-    fn register_force(&mut self, req: &RenewRequest<'_>) -> Result<()>;
 }
 
 struct RenewRequest<'a> {
@@ -2078,19 +2083,6 @@ impl Registrar for ProductionRegistrar {
         )?;
         Ok(RenewalSignal::Done)
     }
-
-    fn register_force(&mut self, req: &RenewRequest<'_>) -> Result<()> {
-        cmd_register(
-            req.dir,
-            req.handle,
-            req.baa_url,
-            req.baa_token,
-            req.baa_cmd,
-            true,
-            false,
-            true,
-        )
-    }
 }
 
 struct AutoRenewStep {
@@ -2104,7 +2096,7 @@ struct AutoRenewStep {
 /// Renewal runs only when the existing cert is inside the 7-day window or the
 /// server requested a refresh. The ledger slot is reserved before the
 /// registrar is called. Failure raises `renewal_due` and stops; this path
-/// never calls [`Registrar::register_force`].
+/// never calls `cmd_register` with force.
 fn run_listen_auto_renew(
     dir: &Path,
     handle: &str,
@@ -5607,7 +5599,10 @@ mod tests {
 
     #[test]
     fn listen_auto_renew_never_calls_cmd_register_with_force() {
-        let src = include_str!("imsg.rs");
+        let src = include_str!("imsg.rs")
+            .split("mod tests {")
+            .next()
+            .expect("production source must precede tests");
         let listen = src
             .split("fn cmd_listen(")
             .nth(1)
@@ -5623,13 +5618,33 @@ mod tests {
             listen.contains("run_listen_auto_renew"),
             "listen --auto-renew must call the dedicated renewal function"
         );
+        let trait_body = src
+            .split("trait Registrar {")
+            .nth(1)
+            .expect("Registrar trait must exist")
+            .split('}')
+            .next()
+            .unwrap();
+        assert!(
+            trait_body.contains("fn renew(") && !trait_body.contains("register_force"),
+            "auto-renew registrar trait must expose only renew"
+        );
+        assert_eq!(
+            trait_body.matches("fn ").count(),
+            1,
+            "Registrar must declare only renew: {trait_body}"
+        );
         let renew = src
             .split("impl Registrar for ProductionRegistrar")
             .nth(1)
             .expect("ProductionRegistrar must exist")
-            .split("fn register_force(")
+            .split("\nstruct ")
             .next()
             .unwrap();
+        assert!(
+            !renew.contains("register_force") && !renew.contains("cmd_register("),
+            "ProductionRegistrar must not contain a force-registration path"
+        );
         assert!(
             renew.contains("force: false") && renew.contains("renewal: true"),
             "auto-renew must perform a non-force renewal"
@@ -5657,6 +5672,37 @@ mod tests {
             "refused renewal must be recorded"
         );
         let _ = std::fs::remove_dir_all(&dir);
+
+        let force_sites: Vec<_> = src.match_indices("cmd_register(").collect();
+        assert_eq!(
+            force_sites.len(),
+            3,
+            "cmd_register must appear only as its definition, the setup call, and the interactive register CLI"
+        );
+        let register_cli = src
+            .split("\"register\" => match flag_value(&args, \"--handle\")")
+            .nth(1)
+            .expect("interactive register CLI must exist")
+            .split("\"zones\" =>")
+            .next()
+            .unwrap();
+        assert!(
+            register_cli.contains("let force = args.iter().any(|a| a == \"--force\")")
+                && register_cli.contains("cmd_register(")
+                && register_cli.contains("force,"),
+            "cmd_register(force=true) must be reachable only from the interactive register CLI"
+        );
+        let setup_register = src
+            .split("fn cmd_setup(")
+            .nth(1)
+            .expect("cmd_setup must exist")
+            .split("\nfn ")
+            .next()
+            .unwrap();
+        assert!(
+            setup_register.contains("cmd_register(") && !setup_register.contains("--force"),
+            "setup registration must not take the force path"
+        );
     }
 
     #[derive(Clone, Copy)]
@@ -5669,7 +5715,6 @@ mod tests {
     struct StubRegistrar {
         mode: StubRenewal,
         renew_calls: usize,
-        force_calls: usize,
         refresh_followups: usize,
     }
 
@@ -5688,11 +5733,6 @@ mod tests {
                     }
                 }
             }
-        }
-
-        fn register_force(&mut self, _req: &RenewRequest<'_>) -> Result<()> {
-            self.force_calls += 1;
-            panic!("listen auto-renew must never enter register_force");
         }
     }
 
@@ -5828,7 +5868,6 @@ mod tests {
             &mut stopped,
         )
         .unwrap();
-        assert_eq!(stub.force_calls, 0, "register_force must never be entered");
         (step, stopped)
     }
 
@@ -5844,7 +5883,6 @@ mod tests {
         let mut stub = StubRegistrar {
             mode: StubRenewal::Succeed,
             renew_calls: 0,
-            force_calls: 0,
             refresh_followups: 0,
         };
         let (step, stopped) = drive_auto_renew(&dir, &mut stub, false);
@@ -5862,7 +5900,6 @@ mod tests {
         let mut stub = StubRegistrar {
             mode: StubRenewal::Succeed,
             renew_calls: 0,
-            force_calls: 0,
             refresh_followups: 0,
         };
         let (step, stopped) = drive_auto_renew(&dir, &mut stub, false);
@@ -5888,13 +5925,11 @@ mod tests {
         let mut stub = StubRegistrar {
             mode: StubRenewal::RefreshRequired,
             renew_calls: 0,
-            force_calls: 0,
             refresh_followups: 0,
         };
         let (step, stopped) = drive_auto_renew(&dir, &mut stub, true);
         assert!(step.renewed && !stopped);
         assert_eq!(stub.renew_calls, 2);
-        assert_eq!(stub.force_calls, 0);
         let _ = std::fs::remove_dir_all(&dir);
 
         // d. renewal failure stops, records the ledger, and raises renewal_due.
@@ -5902,7 +5937,6 @@ mod tests {
         let mut stub = StubRegistrar {
             mode: StubRenewal::Fail,
             renew_calls: 0,
-            force_calls: 0,
             refresh_followups: 0,
         };
         let (step, stopped) = drive_auto_renew(&dir, &mut stub, false);
@@ -5930,7 +5964,6 @@ mod tests {
         .unwrap();
         assert!(!blocked.renewed);
         assert_eq!(stub.renew_calls, 1, "stopped auto-renew must not retry");
-        assert_eq!(stub.force_calls, 0);
         let _ = std::fs::remove_dir_all(&dir);
 
         // e. missing cert is refused, recorded, and alerted without force.
@@ -5938,7 +5971,6 @@ mod tests {
         let mut stub = StubRegistrar {
             mode: StubRenewal::Succeed,
             renew_calls: 0,
-            force_calls: 0,
             refresh_followups: 0,
         };
         let (step, stopped) = drive_auto_renew(&dir, &mut stub, false);
@@ -5968,7 +6000,6 @@ mod tests {
         let mut stub = StubRegistrar {
             mode: StubRenewal::Succeed,
             renew_calls: 0,
-            force_calls: 0,
             refresh_followups: 0,
         };
         let (step, stopped) = drive_auto_renew(&dir, &mut stub, false);
@@ -5986,7 +6017,6 @@ mod tests {
             "cooldown refusal must not consume a slot"
         );
         assert!(!ledger.register.renew_attempts_by_serial["default"].is_empty());
-        assert_eq!(stub.force_calls, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6021,23 +6051,15 @@ mod tests {
 
     #[test]
     fn approval_file_write_requires_a_terminal() {
-        use std::io::IsTerminal;
         let dir = temp_cli_dir("imsg-approval-write-tty");
-        if !std::io::stdin().is_terminal() {
-            let err = write_operator_approval(&dir, ApprovalAction::RegisterForce, "default")
-                .unwrap_err()
-                .to_string();
-            assert!(err.contains("imsg approve"), "{err}");
-            assert!(
-                !dir.join("approval-register-force.json").exists(),
-                "non-terminal stdin must not mint an approval file"
-            );
-        }
-        if !std::io::stdin().is_terminal() {
-            let err = cmd_approve(&dir, "relogin").unwrap_err().to_string();
-            assert!(err.contains("imsg approve"), "{err}");
-            assert!(!dir.join("approval-relogin.json").exists());
-        }
+        let err = cmd_approve_with_terminal(&dir, "relogin", || false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("imsg approve"), "{err}");
+        assert!(
+            !dir.join("approval-relogin.json").exists(),
+            "non-terminal stdin must not let imsg approve mint an approval file"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
