@@ -32,9 +32,20 @@ fn start_mock(state: &Path) -> Daemon {
     daemon
 }
 
-fn write_send_grant_fixture(state: &Path, draft_id: &str) {
+fn call(daemon: &Daemon, method: &str, params: Value) -> imsgd::error::Result<Value> {
+    rpc_call(&daemon.socket_path, method, params)
+}
+
+fn write_send_grant_fixture(state: &Path, draft: &Value) {
     let body = json!({
-        "draft_id": draft_id,
+        "draft_id": draft["draft_id"],
+        "action": draft
+            .get("action")
+            .and_then(|v| v.as_str())
+            .or_else(|| draft.pointer("/preview/action").and_then(|v| v.as_str()))
+            .unwrap_or("send_message"),
+        "serial": imsgd::backend::hardware_serial(state),
+        "draft_hash": draft["draft_hash"],
         "expires_at": std::time::SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -91,7 +102,10 @@ fn seed_registered(state: &Path) {
 
 fn assert_no_secrets(value: &Value) {
     let found = secret_keys_in(value);
-    assert!(found.is_empty(), "secret keys in output: {found:?} value={value}");
+    assert!(
+        found.is_empty(),
+        "secret keys in output: {found:?} value={value}"
+    );
 }
 
 fn circuit_breaker_approval_files(state: &Path) -> Vec<String> {
@@ -122,16 +136,13 @@ fn login_loop_is_refused_through_the_daemon() {
     let state = temp_state();
     seed_ledger(&state);
     let daemon = start_mock(&state);
-    daemon
-        .call("operator.login", json!({}))
-        .expect("first login");
-    assert_eq!(daemon.mock_login_calls(), 1);
-    let err = daemon.call("operator.login", json!({})).unwrap_err();
+    let err = call(&daemon, "operator.login", json!({})).unwrap_err();
     assert!(
-        err.body.message.contains("refusing fresh login")
-            || err.body.code == "IMSG_LOGIN_COOLDOWN"
+        err.body.message.contains("operator-only") || err.body.message.contains("interactive"),
+        "{}",
+        err.body.message
     );
-    assert_eq!(daemon.mock_login_calls(), 1);
+    assert_eq!(daemon.mock_login_calls(), 0);
 }
 
 #[test]
@@ -139,13 +150,13 @@ fn register_loop_is_refused_through_the_daemon() {
     let state = temp_state();
     seed_ledger(&state);
     let daemon = start_mock(&state);
-    daemon
-        .call("operator.register", json!({}))
-        .expect("first register");
-    assert_eq!(daemon.mock_register_calls(), 1);
-    let err = daemon.call("operator.register", json!({})).unwrap_err();
-    assert_eq!(err.body.code, "IMSG_REGISTER_REFUSED_REDUNDANT");
-    assert_eq!(daemon.mock_register_calls(), 1);
+    let err = call(&daemon, "operator.register", json!({})).unwrap_err();
+    assert!(
+        err.body.message.contains("operator-only") || err.body.message.contains("interactive"),
+        "{}",
+        err.body.message
+    );
+    assert_eq!(daemon.mock_register_calls(), 0);
 }
 
 #[test]
@@ -155,10 +166,13 @@ fn daemon_cannot_reach_a_force_register_path() {
     let daemon = start_mock(&state);
     let before = daemon.mock_register_calls();
 
-    let err = daemon
-        .call("operator.register", json!({"force": true}))
-        .unwrap_err();
-    assert_eq!(err.body.code, "IMSG_REGISTER_APPROVAL_REQUIRED");
+    let err = call(&daemon, "operator.register", json!({"force": true})).unwrap_err();
+    assert!(
+        err.body.message.contains("operator-only")
+            || err.body.code == "IMSG_REGISTER_APPROVAL_REQUIRED",
+        "{}",
+        err.body.message
+    );
 
     for method in [
         "operator.register_force",
@@ -167,7 +181,7 @@ fn daemon_cannot_reach_a_force_register_path() {
         "imsg_operator_register_force",
         "cmd_register",
     ] {
-        let err = daemon.call(method, json!({"force": true})).unwrap_err();
+        let err = call(&daemon, method, json!({"force": true})).unwrap_err();
         assert!(
             err.body.message.contains("unknown method")
                 || err.body.message.contains("operator-only")
@@ -198,8 +212,13 @@ fn daemon_cannot_reach_a_force_register_path() {
 
     assert_eq!(daemon.mock_register_calls(), before);
 
-    let renewed = daemon.call("operator.renew", json!({})).unwrap_err();
-    assert_eq!(renewed.body.code, "IMSG_NOT_CONFIGURED");
+    let renewed = call(&daemon, "operator.renew", json!({})).unwrap_err();
+    assert!(
+        renewed.body.message.contains("operator-only")
+            || renewed.body.code == "IMSG_NOT_CONFIGURED",
+        "{}",
+        renewed.body.message
+    );
     assert_eq!(daemon.mock_register_calls(), before);
 }
 
@@ -210,9 +229,9 @@ fn daemon_cannot_create_approval_files() {
     let daemon = start_mock(&state);
     assert_no_circuit_breaker_approvals(&state);
 
-    let _ = daemon.call("operator.login", json!({}));
-    let _ = daemon.call("operator.register", json!({}));
-    let _ = daemon.call("operator.register", json!({"force": true}));
+    let _ = call(&daemon, "operator.login", json!({}));
+    let _ = call(&daemon, "operator.register", json!({}));
+    let _ = call(&daemon, "operator.register", json!({"force": true}));
     for method in [
         "operator.approve",
         "approve",
@@ -220,7 +239,7 @@ fn daemon_cannot_create_approval_files() {
         "write_operator_approval",
         "write_operator_approval_with_terminal",
     ] {
-        let err = daemon.call(method, json!({"action": "relogin"})).unwrap_err();
+        let err = call(&daemon, method, json!({"action": "relogin"})).unwrap_err();
         assert!(
             err.body.message.contains("unknown method")
                 || err.body.message.contains("operator-only")
@@ -228,22 +247,28 @@ fn daemon_cannot_create_approval_files() {
             "{method}: {}",
             err.body.message
         );
-        let _ = rpc_call(&daemon.socket_path, method, json!({"action": "register-force"}));
+        let _ = rpc_call(
+            &daemon.socket_path,
+            method,
+            json!({"action": "register-force"}),
+        );
     }
 
-    let draft = daemon
-        .call(
-            "prepare_send",
-            json!({"to": ["alice@example.com"], "text": "hello"}),
-        )
-        .unwrap();
+    let draft = call(
+        &daemon,
+        "prepare_send",
+        json!({"to": ["alice@example.com"], "text": "hello"}),
+    )
+    .unwrap();
     let draft_id = draft["draft_id"].as_str().unwrap();
-    daemon
-        .call("request_approval", json!({"draft_id": draft_id}))
-        .unwrap();
-    daemon
-        .call("operator.grant_send", json!({"draft_id": draft_id}))
-        .unwrap();
+    call(&daemon, "request_approval", json!({"draft_id": draft_id})).unwrap();
+    write_send_grant_fixture(&state, &draft);
+    call(
+        &daemon,
+        "operator.grant_send",
+        json!({"draft_id": draft_id}),
+    )
+    .unwrap();
 
     assert_no_circuit_breaker_approvals(&state);
 }
@@ -255,6 +280,8 @@ const FORBIDDEN_SOURCE_IDS: &[&str] = &[
     "mint_setup_relogin_approval",
     "register_force",
     "cmd_register",
+    "write_send_grant_file_unchecked",
+    "pub fn call",
 ];
 
 fn collect_rs_sources(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -280,6 +307,17 @@ fn assert_crate_src_has_no_forbidden_ids(crate_src: &Path) {
     for path in files {
         let text = std::fs::read_to_string(&path).unwrap();
         for id in FORBIDDEN_SOURCE_IDS {
+            if *id == "write_send_grant_file_unchecked"
+                && path.file_name().and_then(|n| n.to_str()) == Some("daemon.rs")
+            {
+                assert!(
+                    !text.contains("pub fn write_send_grant_file_unchecked")
+                        && !text.contains("pub(crate) fn write_send_grant_file_unchecked"),
+                    "{} exports the unchecked send-grant writer",
+                    path.display()
+                );
+                continue;
+            }
             assert!(
                 !text.contains(id),
                 "{} references forbidden identifier {id}",
@@ -340,12 +378,12 @@ fn unapproved_send_is_refused() {
     let state = temp_state();
     seed_registered(&state);
     let daemon = start_mock(&state);
-    let err = daemon
-        .call(
-            "send_message",
-            json!({"to": ["alice@example.com"], "text": "hi", "approval_id": "missing"}),
-        )
-        .unwrap_err();
+    let err = call(
+        &daemon,
+        "send_message",
+        json!({"to": ["alice@example.com"], "text": "hi", "approval_id": "missing"}),
+    )
+    .unwrap_err();
     assert_eq!(err.body.code, "IMSG_APPROVAL_REQUIRED");
     assert!(daemon.mock_sends().is_empty());
 }
@@ -355,38 +393,40 @@ fn approvals_are_single_use_and_bound_to_draft_hash() {
     let state = temp_state();
     seed_registered(&state);
     let daemon = start_mock(&state);
-    let draft = daemon
-        .call(
-            "prepare_send",
-            json!({"to": ["alice@example.com"], "text": "hello"}),
-        )
-        .unwrap();
+    let draft = call(
+        &daemon,
+        "prepare_send",
+        json!({"to": ["alice@example.com"], "text": "hello"}),
+    )
+    .unwrap();
     assert_no_secrets(&draft);
     let draft_id = draft["draft_id"].as_str().unwrap();
-    let pending = daemon
-        .call("request_approval", json!({"draft_id": draft_id}))
-        .unwrap();
+    let pending = call(&daemon, "request_approval", json!({"draft_id": draft_id})).unwrap();
     assert_eq!(pending["status"], "pending");
     assert!(pending.get("approval_id").is_none());
-    let granted = daemon
-        .call("operator.grant_send", json!({"draft_id": draft_id}))
-        .unwrap();
+    write_send_grant_fixture(&state, &draft);
+    let granted = call(
+        &daemon,
+        "operator.grant_send",
+        json!({"draft_id": draft_id}),
+    )
+    .unwrap();
     let approval_id = granted["approval_id"].as_str().unwrap().to_string();
 
-    let mismatch = daemon
-        .call(
-            "send_message",
-            json!({"to": ["alice@example.com"], "text": "other", "approval_id": approval_id}),
-        )
-        .unwrap_err();
+    let mismatch = call(
+        &daemon,
+        "send_message",
+        json!({"to": ["alice@example.com"], "text": "other", "approval_id": approval_id}),
+    )
+    .unwrap_err();
     assert_eq!(mismatch.body.code, "IMSG_APPROVAL_INVALID");
 
-    let sent = daemon
-        .call(
-            "send_message",
-            json!({"to": ["alice@example.com"], "text": "hello", "approval_id": approval_id}),
-        )
-        .unwrap();
+    let sent = call(
+        &daemon,
+        "send_message",
+        json!({"to": ["alice@example.com"], "text": "hello", "approval_id": approval_id}),
+    )
+    .unwrap();
     assert_no_secrets(&sent);
     assert_eq!(sent["submitted"], true);
     let sends = daemon.mock_sends();
@@ -394,12 +434,12 @@ fn approvals_are_single_use_and_bound_to_draft_hash() {
     assert!(sends[0].used_5032_retry);
     assert_eq!(sends[0].recipients, vec!["mailto:alice@example.com"]);
 
-    let reuse = daemon
-        .call(
-            "send_message",
-            json!({"to": ["alice@example.com"], "text": "hello", "approval_id": approval_id}),
-        )
-        .unwrap_err();
+    let reuse = call(
+        &daemon,
+        "send_message",
+        json!({"to": ["alice@example.com"], "text": "hello", "approval_id": approval_id}),
+    )
+    .unwrap_err();
     assert_eq!(reuse.body.code, "IMSG_APPROVAL_INVALID");
 }
 
@@ -418,7 +458,7 @@ fn tool_outputs_contain_no_secret_keys() {
         ("verify", json!({"mode": "baa_only"})),
         ("events.since", json!({"seq": 0})),
     ] {
-        let out = daemon.call(method, params).unwrap();
+        let out = call(&daemon, method, params).unwrap();
         assert_no_secrets(&out);
         if method == "query_peer" {
             assert!(out["kt_verified"].is_null());
@@ -434,9 +474,7 @@ fn password_arguments_are_rejected() {
     let state = temp_state();
     seed_ledger(&state);
     let daemon = start_mock(&state);
-    let err = daemon
-        .call("operator.login", json!({"password": "nope"}))
-        .unwrap_err();
+    let err = call(&daemon, "operator.login", json!({"password": "nope"})).unwrap_err();
     assert_eq!(err.body.code, "IMSG_INVALID_ARGUMENT");
     assert_eq!(daemon.mock_login_calls(), 0);
 }
@@ -476,7 +514,7 @@ fn socket_grant_requires_operator_file() {
     )
     .unwrap_err();
     assert_eq!(err.body.code, "IMSG_APPROVAL_REQUIRED");
-    write_send_grant_fixture(&state, draft_id);
+    write_send_grant_fixture(&state, &draft);
     let granted = rpc_call(
         &daemon.socket_path,
         "operator.grant_send",
@@ -542,7 +580,6 @@ fn daemon_under_pty_detaches_stdin_and_cannot_write_approvals() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_imsgd"))
         .arg("--mock")
         .env("IMSG_STATE_DIR", &state)
-        .env("IMSG_RUNTIME_DIR", &runtime)
         .stdin(slave)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -625,7 +662,6 @@ fn grant_send_refuses_non_tty_stdin_and_succeeds_on_a_pty() {
     let refused = Command::new(env!("CARGO_BIN_EXE_imsgd"))
         .args(["grant-send", &draft_id])
         .env("IMSG_STATE_DIR", &state)
-        .env("IMSG_RUNTIME_DIR", state.join("run"))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -644,7 +680,6 @@ fn grant_send_refuses_non_tty_stdin_and_succeeds_on_a_pty() {
     let granted = Command::new(env!("CARGO_BIN_EXE_imsgd"))
         .args(["grant-send", &draft_id])
         .env("IMSG_STATE_DIR", &state)
-        .env("IMSG_RUNTIME_DIR", state.join("run"))
         .stdin(slave)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -671,36 +706,123 @@ fn attachment_draft_hash_covers_file_bytes() {
     let file = outbox.join("note.txt");
     std::fs::write(&file, b"first-bytes").unwrap();
     let daemon = start_mock(&state);
-    let draft = daemon
-        .call(
-            "prepare_send",
-            json!({
-                "action": "send_attachment",
-                "to": ["alice@example.com"],
-                "file_ref": "note.txt",
-                "caption": "n"
-            }),
-        )
-        .unwrap();
+    let draft = call(
+        &daemon,
+        "prepare_send",
+        json!({
+            "action": "send_attachment",
+            "to": ["alice@example.com"],
+            "file_ref": "note.txt",
+            "caption": "n"
+        }),
+    )
+    .unwrap();
     let draft_id = draft["draft_id"].as_str().unwrap().to_string();
-    daemon
-        .call("request_approval", json!({"draft_id": draft_id}))
-        .unwrap();
-    let granted = daemon
-        .call("operator.grant_send", json!({"draft_id": draft_id}))
-        .unwrap();
+    call(&daemon, "request_approval", json!({"draft_id": draft_id})).unwrap();
+    write_send_grant_fixture(&state, &draft);
+    let granted = call(
+        &daemon,
+        "operator.grant_send",
+        json!({"draft_id": draft_id}),
+    )
+    .unwrap();
     let approval_id = granted["approval_id"].as_str().unwrap().to_string();
     std::fs::write(&file, b"changed-bytes").unwrap();
-    let err = daemon
-        .call(
-            "send_attachment",
-            json!({
-                "to": ["alice@example.com"],
-                "file_ref": "note.txt",
-                "caption": "n",
-                "approval_id": approval_id
-            }),
-        )
-        .unwrap_err();
+    let err = call(
+        &daemon,
+        "send_attachment",
+        json!({
+            "to": ["alice@example.com"],
+            "file_ref": "note.txt",
+            "caption": "n",
+            "approval_id": approval_id
+        }),
+    )
+    .unwrap_err();
     assert_eq!(err.body.code, "IMSG_APPROVAL_INVALID");
+}
+
+#[test]
+fn unimplemented_mutations_return_offline_without_consuming_approval() {
+    let state = temp_state();
+    seed_registered(&state);
+    let daemon = start_mock(&state);
+
+    for (action, method, params) in [
+        (
+            "react",
+            "react",
+            json!({"guid": "g1", "reaction": "love", "handle": "alice@example.com"}),
+        ),
+        (
+            "edit_message",
+            "edit_message",
+            json!({"guid": "g1", "text": "edited"}),
+        ),
+        ("unsend_message", "unsend_message", json!({"guid": "g1"})),
+        (
+            "group_rename",
+            "group_rename",
+            json!({"chat_id": "c1", "name": "n"}),
+        ),
+        (
+            "group_participants",
+            "group_participants",
+            json!({"chat_id": "c1", "add": ["alice@example.com"]}),
+        ),
+        (
+            "group_photo",
+            "group_photo",
+            json!({"chat_id": "c1", "file_ref": "p.png"}),
+        ),
+        (
+            "send_receipt",
+            "send_receipt",
+            json!({"kind": "read", "guid": "g1", "handle": "alice@example.com"}),
+        ),
+    ] {
+        let mut prepare = params.clone();
+        prepare
+            .as_object_mut()
+            .unwrap()
+            .insert("action".into(), json!(action));
+        let draft = call(&daemon, "prepare_send", prepare).unwrap();
+        let draft_id = draft["draft_id"].as_str().unwrap().to_string();
+        call(&daemon, "request_approval", json!({"draft_id": draft_id})).unwrap();
+        write_send_grant_fixture(&state, &draft);
+        let granted = call(
+            &daemon,
+            "operator.grant_send",
+            json!({"draft_id": draft_id}),
+        )
+        .unwrap();
+        let approval_id = granted["approval_id"].as_str().unwrap().to_string();
+        let grant_path = state.join("imsgd-send-grant.json");
+        assert!(
+            !grant_path.exists(),
+            "grant file should be consumed only by grant-send"
+        );
+
+        let mut invoke = params.clone();
+        invoke
+            .as_object_mut()
+            .unwrap()
+            .insert("approval_id".into(), json!(approval_id));
+        let err = call(&daemon, method, invoke.clone()).unwrap_err();
+        assert_eq!(err.body.code, "IMSG_COURIER_OFFLINE", "{method}");
+        let again = call(&daemon, method, invoke).unwrap_err();
+        assert_eq!(
+            again.body.code, "IMSG_COURIER_OFFLINE",
+            "{method} must leave the approval unused"
+        );
+        assert_ne!(again.body.code, "IMSG_APPROVAL_INVALID");
+    }
+
+    let typing = call(
+        &daemon,
+        "typing",
+        json!({"handle": "alice@example.com", "active": true}),
+    )
+    .unwrap_err();
+    assert_eq!(typing.body.code, "IMSG_COURIER_OFFLINE");
 }

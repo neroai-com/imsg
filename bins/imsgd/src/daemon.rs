@@ -39,7 +39,7 @@ pub struct DaemonConfig {
 impl DaemonConfig {
     pub fn from_env(mock: bool) -> Result<Self> {
         let state_dir = resolve_state_dir()?;
-        let runtime_dir = resolve_runtime_dir(&state_dir);
+        let runtime_dir = resolve_runtime_dir(&state_dir)?;
         Ok(Self {
             state_dir,
             runtime_dir,
@@ -72,9 +72,8 @@ impl Daemon {
     pub fn start(config: DaemonConfig) -> Result<Self> {
         refuse_git_work_tree(&config.state_dir)?;
         ensure_dir_0700(&config.state_dir)?;
-        let lock = StateDirLock::acquire(&config.state_dir).map_err(|e| {
-            DaemonError::new("IMSG_STATE_LOCKED", e.to_string(), false)
-        })?;
+        let lock = StateDirLock::acquire(&config.state_dir)
+            .map_err(|e| DaemonError::new("IMSG_STATE_LOCKED", e.to_string(), false))?;
         verify_secret_modes(&config.state_dir)?;
         validate_baa_url_if_configured(&config.state_dir)?;
         ensure_dir_0700(&config.runtime_dir)?;
@@ -113,12 +112,18 @@ impl Daemon {
 
     /// Serve until `stop` is set. Used by the binary.
     pub fn serve_forever(&self) -> Result<()> {
+        set_socket_umask();
         let listener = UnixListener::bind(&self.socket_path).map_err(|e| {
             DaemonError::new("IMSG_INVALID_ARGUMENT", format!("listen: {e}"), false)
         })?;
-        std::fs::set_permissions(&self.socket_path, std::fs::Permissions::from_mode(0o600)).map_err(
-            |e| DaemonError::new("IMSG_INVALID_ARGUMENT", format!("chmod 0600 socket: {e}"), false),
-        )?;
+        std::fs::set_permissions(&self.socket_path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| {
+                DaemonError::new(
+                    "IMSG_INVALID_ARGUMENT",
+                    format!("chmod 0600 socket: {e}"),
+                    false,
+                )
+            })?;
         listener
             .set_nonblocking(true)
             .map_err(|e| DaemonError::new("IMSG_INVALID_ARGUMENT", e.to_string(), false))?;
@@ -147,6 +152,7 @@ impl Daemon {
         let state_dir = self.state_dir.clone();
         let stop = Arc::clone(&self.stop);
         std::thread::spawn(move || {
+            set_socket_umask();
             let listener = match UnixListener::bind(&listener_path) {
                 Ok(l) => l,
                 Err(_) => {
@@ -157,7 +163,8 @@ impl Daemon {
                     }
                 }
             };
-            if std::fs::set_permissions(&listener_path, std::fs::Permissions::from_mode(0o600)).is_err()
+            if std::fs::set_permissions(&listener_path, std::fs::Permissions::from_mode(0o600))
+                .is_err()
             {
                 return;
             }
@@ -184,8 +191,9 @@ impl Daemon {
         self.stop.store(true, Ordering::SeqCst);
     }
 
-    /// Direct in-process RPC for tests (still runs the same guards).
-    pub fn call(&self, method: &str, params: Value) -> Result<Value> {
+    /// Direct in-process RPC. Sets `operator_channel`, so this is test-only.
+    #[cfg(test)]
+    pub(crate) fn call(&self, method: &str, params: Value) -> Result<Value> {
         let mut inner = self.inner.lock().map_err(|_| {
             DaemonError::new("IMSG_INVALID_ARGUMENT", "daemon lock poisoned", false)
         })?;
@@ -224,15 +232,16 @@ impl Drop for Daemon {
 fn handle_client(stream: UnixStream, inner: Arc<Mutex<Inner>>, state_dir: &Path) -> Result<()> {
     authorize_peer(&stream)?;
     let _ = stream.set_nonblocking(false);
-    let mut reader = BufReader::new(stream.try_clone().map_err(|e| {
-        DaemonError::new("IMSG_INVALID_ARGUMENT", e.to_string(), false)
-    })?);
+    let mut reader = BufReader::new(
+        stream
+            .try_clone()
+            .map_err(|e| DaemonError::new("IMSG_INVALID_ARGUMENT", e.to_string(), false))?,
+    );
     let mut writer = stream;
     loop {
         let mut line = String::new();
-        let n = read_capped_line(&mut reader, &mut line).map_err(|e| {
-            DaemonError::new("IMSG_INVALID_ARGUMENT", e.to_string(), false)
-        })?;
+        let n = read_capped_line(&mut reader, &mut line)
+            .map_err(|e| DaemonError::new("IMSG_INVALID_ARGUMENT", e.to_string(), false))?;
         if n == 0 {
             break;
         }
@@ -318,8 +327,9 @@ fn dispatch(
         "guard_status" => guard_status(state_dir),
         "events.since" | "imsg_events_since" => events_since(inner, &params),
         "prepare_send" => prepare_send(inner, state_dir, &params),
+        "get_draft" => get_draft(inner, &params),
         "request_approval" => request_approval(inner, &params),
-            "operator.grant_send" => grant_send(inner, state_dir, &params, operator_channel),
+        "operator.grant_send" => grant_send(inner, state_dir, &params, operator_channel),
         "send_message" => send_message(inner, state_dir, &params),
         "send_attachment" => send_attachment(inner, state_dir, &params),
         "react" | "edit_message" | "unsend_message" | "group_rename" | "group_participants"
@@ -378,7 +388,11 @@ fn doctor(state_dir: &Path) -> Result<Value> {
             "detail": detail,
         }));
     };
-    push("device", state_dir.join("device.json").exists(), "device identity");
+    push(
+        "device",
+        state_dir.join("device.json").exists(),
+        "device identity",
+    );
     push(
         "anisette",
         state_dir.join("direct-state.json").exists(),
@@ -511,7 +525,11 @@ fn history(inner: &Inner, params: &Value) -> Result<Value> {
         .store
         .messages_for_chat(chat_id)
         .into_iter()
-        .filter(|m| before.map(|b| m.timestamp_ns.unwrap_or(0) < b).unwrap_or(true))
+        .filter(|m| {
+            before
+                .map(|b| m.timestamp_ns.unwrap_or(0) < b)
+                .unwrap_or(true)
+        })
         .map(message_json)
         .collect();
     if msgs.len() > limit {
@@ -660,6 +678,17 @@ fn prepare_send(inner: &mut Inner, state_dir: &Path, params: &Value) -> Result<V
     }))
 }
 
+fn get_draft(inner: &Inner, params: &Value) -> Result<Value> {
+    let draft_id = required_str(params, "draft_id")?;
+    let draft = inner.approvals.get_draft(draft_id)?;
+    Ok(json!({
+        "draft_id": draft.draft_id,
+        "action": draft.action,
+        "draft_hash": draft.draft_hash,
+        "expires_at": draft.expires_at,
+    }))
+}
+
 fn request_approval(inner: &mut Inner, params: &Value) -> Result<Value> {
     let draft_id = required_str(params, "draft_id")?;
     let pending = inner.approvals.request(draft_id)?;
@@ -688,8 +717,15 @@ fn grant_send(
     operator_channel: bool,
 ) -> Result<Value> {
     let draft_id = required_str(params, "draft_id")?;
+    let draft = inner.approvals.get_draft(draft_id)?.clone();
     if !operator_channel {
-        consume_send_grant_file(state_dir, draft_id)?;
+        consume_send_grant_file(
+            state_dir,
+            draft_id,
+            &draft.action,
+            &hardware_serial(state_dir),
+            &draft.draft_hash,
+        )?;
     }
     let approval_id = inner.approvals.grant(draft_id)?;
     Ok(json!({"approval_id": approval_id, "draft_id": draft_id}))
@@ -697,7 +733,13 @@ fn grant_send(
 
 /// Operator `imsgd grant-send` writes this file after a terminal check.
 /// The daemon consumes it; agents cannot mint it through MCP.
-pub fn write_send_grant_file(state_dir: &Path, draft_id: &str) -> Result<()> {
+pub fn write_send_grant_file(
+    state_dir: &Path,
+    draft_id: &str,
+    action: &str,
+    serial: &str,
+    draft_hash: &str,
+) -> Result<()> {
     use std::io::IsTerminal;
     if !std::io::stdin().is_terminal() {
         return Err(DaemonError::new(
@@ -706,12 +748,21 @@ pub fn write_send_grant_file(state_dir: &Path, draft_id: &str) -> Result<()> {
             false,
         ));
     }
-    write_send_grant_file_unchecked(state_dir, draft_id)
+    write_send_grant_file_unchecked(state_dir, draft_id, action, serial, draft_hash)
 }
 
-fn write_send_grant_file_unchecked(state_dir: &Path, draft_id: &str) -> Result<()> {
+fn write_send_grant_file_unchecked(
+    state_dir: &Path,
+    draft_id: &str,
+    action: &str,
+    serial: &str,
+    draft_hash: &str,
+) -> Result<()> {
     let body = json!({
         "draft_id": draft_id,
+        "action": action,
+        "serial": serial,
+        "draft_hash": draft_hash,
         "expires_at": unix_now_secs().saturating_add(crate::approvals::DRAFT_TTL_SECS),
     });
     let bytes = serde_json::to_vec(&body).map_err(|e| DaemonError::invalid(e.to_string()))?;
@@ -719,19 +770,28 @@ fn write_send_grant_file_unchecked(state_dir: &Path, draft_id: &str) -> Result<(
         .map_err(|e| DaemonError::new("IMSG_APPROVAL_INVALID", e.to_string(), false))
 }
 
-fn consume_send_grant_file(state_dir: &Path, draft_id: &str) -> Result<()> {
+fn consume_send_grant_file(
+    state_dir: &Path,
+    draft_id: &str,
+    action: &str,
+    serial: &str,
+    draft_hash: &str,
+) -> Result<()> {
     let path = state_dir.join("imsgd-send-grant.json");
     refuse_grant_symlink(&path)?;
-    validate_send_grant_file(&path, draft_id)?;
+    validate_send_grant_file(&path, draft_id, action, serial, draft_hash)?;
     let consumed = state_dir.join(format!(".imsgd-send-grant.consumed.{}", std::process::id()));
     std::fs::rename(&path, &consumed).map_err(|e| {
         DaemonError::new(
             "IMSG_APPROVAL_REQUIRED",
-            format!("missing or unreadable send-grant file {}: {e}", path.display()),
+            format!(
+                "missing or unreadable send-grant file {}: {e}",
+                path.display()
+            ),
             false,
         )
     })?;
-    let claimed = validate_send_grant_file(&consumed, draft_id);
+    let claimed = validate_send_grant_file(&consumed, draft_id, action, serial, draft_hash);
     std::fs::remove_file(&consumed).map_err(|e| {
         DaemonError::new(
             "IMSG_APPROVAL_INVALID",
@@ -759,10 +819,17 @@ fn refuse_grant_symlink(path: &Path) -> Result<()> {
     }
 }
 
-fn validate_send_grant_file(path: &Path, draft_id: &str) -> Result<()> {
+fn validate_send_grant_file(
+    path: &Path,
+    draft_id: &str,
+    action: &str,
+    serial: &str,
+    draft_hash: &str,
+) -> Result<()> {
     let bytes = read_grant_nofollow(path)?;
-    let value: Value = serde_json::from_slice(&bytes)
-        .map_err(|_| DaemonError::new("IMSG_APPROVAL_INVALID", "send-grant file is corrupt", false))?;
+    let value: Value = serde_json::from_slice(&bytes).map_err(|_| {
+        DaemonError::new("IMSG_APPROVAL_INVALID", "send-grant file is corrupt", false)
+    })?;
     if value.get("draft_id").and_then(|v| v.as_str()) != Some(draft_id) {
         return Err(DaemonError::new(
             "IMSG_APPROVAL_INVALID",
@@ -770,7 +837,31 @@ fn validate_send_grant_file(path: &Path, draft_id: &str) -> Result<()> {
             false,
         ));
     }
-    let expires = value.get("expires_at").and_then(|v| v.as_u64()).unwrap_or(0);
+    if value.get("action").and_then(|v| v.as_str()) != Some(action) {
+        return Err(DaemonError::new(
+            "IMSG_APPROVAL_INVALID",
+            "send-grant file is bound to a different action",
+            false,
+        ));
+    }
+    if value.get("serial").and_then(|v| v.as_str()) != Some(serial) {
+        return Err(DaemonError::new(
+            "IMSG_APPROVAL_INVALID",
+            "send-grant file is bound to a different serial",
+            false,
+        ));
+    }
+    if value.get("draft_hash").and_then(|v| v.as_str()) != Some(draft_hash) {
+        return Err(DaemonError::new(
+            "IMSG_APPROVAL_INVALID",
+            "send-grant file is bound to a different draft hash",
+            false,
+        ));
+    }
+    let expires = value
+        .get("expires_at")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
     let now = unix_now_secs();
     if now > expires {
         return Err(DaemonError::new(
@@ -797,7 +888,10 @@ fn read_grant_nofollow(path: &Path) -> Result<Vec<u8>> {
         .map_err(|e| {
             DaemonError::new(
                 "IMSG_APPROVAL_REQUIRED",
-                format!("missing or unreadable send-grant file {}: {e}", path.display()),
+                format!(
+                    "missing or unreadable send-grant file {}: {e}",
+                    path.display()
+                ),
                 false,
             )
         })?;
@@ -830,7 +924,10 @@ fn read_grant_nofollow(path: &Path) -> Result<Vec<u8>> {
     if meta.uid() != euid {
         return Err(DaemonError::new(
             "IMSG_APPROVAL_INVALID",
-            format!("send-grant file {} is not owned by the current user", path.display()),
+            format!(
+                "send-grant file {} is not owned by the current user",
+                path.display()
+            ),
             false,
         ));
     }
@@ -839,6 +936,32 @@ fn read_grant_nofollow(path: &Path) -> Result<Vec<u8>> {
         .read_to_end(&mut bytes)
         .map_err(|e| DaemonError::new("IMSG_APPROVAL_INVALID", e.to_string(), false))?;
     Ok(bytes)
+}
+
+fn set_socket_umask() {
+    let _ = rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
+}
+
+fn confined_attachment_source(inbox: &Path, local: &str) -> Result<PathBuf> {
+    let candidate = PathBuf::from(local);
+    match std::fs::symlink_metadata(&candidate) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(DaemonError::new(
+                "IMSG_PATH_NOT_ALLOWED",
+                "attachment source is a symlink",
+                false,
+            ));
+        }
+        Ok(_) => {}
+        Err(e) => {
+            return Err(DaemonError::new(
+                "IMSG_PATH_NOT_ALLOWED",
+                format!("attachment source: {e}"),
+                false,
+            ));
+        }
+    }
+    confine_to_dir(inbox, local)
 }
 
 fn require_registered(state_dir: &Path) -> Result<()> {
@@ -888,9 +1011,11 @@ fn send_attachment(inner: &mut Inner, state_dir: &Path, params: &Value) -> Resul
         .approvals
         .consume_for_action(approval_id, "send_attachment", &payload)?;
     let meta = std::fs::metadata(&path).map_err(|e| DaemonError::invalid(e.to_string()))?;
-    let rec = inner
-        .backend
-        .send_with_5032_retry(state_dir, &to, params.get("caption").and_then(|v| v.as_str()).unwrap_or(""))?;
+    let rec = inner.backend.send_with_5032_retry(
+        state_dir,
+        &to,
+        params.get("caption").and_then(|v| v.as_str()).unwrap_or(""),
+    )?;
     Ok(json!({
         "guid": rec.guid,
         "file_name": path.file_name().and_then(|s| s.to_str()).unwrap_or("file"),
@@ -914,31 +1039,27 @@ fn approved_mutation(
             obj.insert("handle".into(), json!(normalize_handle(handle)));
         }
     }
-    inner
-        .approvals
-        .consume_for_action(approval_id, method, &payload)?;
-    Ok(json!({"ok": true, "guid": payload.get("guid").cloned().unwrap_or(Value::Null)}))
+    let _ = (inner, approval_id, payload, method);
+    Err(courier_offline(
+        "this mutation has no courier backend and does not consume the approval",
+    ))
 }
 
 fn send_receipt(inner: &mut Inner, params: &Value) -> Result<Value> {
-    let kind = required_str(params, "kind")?;
-    if kind == "read" {
-        let approval_id = required_str(params, "approval_id")?;
-        let mut payload = params.clone();
-        if let Some(obj) = payload.as_object_mut() {
-            obj.remove("approval_id");
-        }
-        inner
-            .approvals
-            .consume_for_action(approval_id, "send_receipt", &payload)?;
-    }
-    let _ = inner;
-    Ok(json!({"ok": true}))
+    let _ = required_str(params, "kind")?;
+    let _ = (inner, params);
+    Err(courier_offline(
+        "receipts have no courier backend and do not consume the approval",
+    ))
 }
 
 fn typing(_inner: &mut Inner, params: &Value) -> Result<Value> {
     let _ = required_str(params, "handle")?;
-    Ok(json!({"ok": true}))
+    Err(courier_offline("typing has no courier backend"))
+}
+
+fn courier_offline(message: &str) -> DaemonError {
+    DaemonError::new("IMSG_COURIER_OFFLINE", message, true)
 }
 
 fn mark_chat_read(inner: &mut Inner, params: &Value) -> Result<Value> {
@@ -983,7 +1104,8 @@ fn download_attachment(inner: &Inner, state_dir: &Path, params: &Value) -> Resul
     // Without a live courier the daemon cannot fetch MMCS bytes. Tests seed
     // local_path; production returns courier offline rather than writing keys.
     if let Some(local) = &att.local_path {
-        let bytes = std::fs::read(local).map_err(|e| DaemonError::invalid(e.to_string()))?;
+        let source = confined_attachment_source(&inbox, local)?;
+        let bytes = std::fs::read(&source).map_err(|e| DaemonError::invalid(e.to_string()))?;
         imsg::store::save_bytes_0600(&dest, &bytes)
             .map_err(|e| DaemonError::new("IMSG_INVALID_ARGUMENT", e.to_string(), false))?;
         return Ok(json!({
@@ -1073,7 +1195,9 @@ fn operator_login(
         }
         Err(e) => {
             ledger.record_login_failure(unix_now_secs());
-            let _ = ledger.save(state_dir);
+            ledger.save(state_dir).map_err(|save_err| {
+                DaemonError::new("IMSG_LOGIN_COOLDOWN", save_err.to_string(), false)
+            })?;
             Err(e)
         }
     }
@@ -1125,7 +1249,9 @@ fn operator_register(
         }
         Err(e) => {
             ledger.record_register_failure(unix_now_secs());
-            let _ = ledger.save(state_dir);
+            ledger.save(state_dir).map_err(|save_err| {
+                DaemonError::new("IMSG_INVALID_ARGUMENT", save_err.to_string(), false)
+            })?;
             Err(e)
         }
     }
@@ -1221,35 +1347,89 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "imsgd-grant-{}-{}",
-            std::process::id(),
-            nanos
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("imsgd-grant-{}-{}", std::process::id(), nanos));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         dir
     }
 
     fn write_grant(state: &Path, draft_id: &str, expires_at: u64, mode: u32) {
-        let body = json!({"draft_id": draft_id, "expires_at": expires_at});
+        write_grant_bound(
+            state,
+            draft_id,
+            "send_message",
+            "default",
+            "hash-1",
+            expires_at,
+            mode,
+        );
+    }
+
+    fn write_grant_bound(
+        state: &Path,
+        draft_id: &str,
+        action: &str,
+        serial: &str,
+        draft_hash: &str,
+        expires_at: u64,
+        mode: u32,
+    ) {
+        let body = json!({
+            "draft_id": draft_id,
+            "action": action,
+            "serial": serial,
+            "draft_hash": draft_hash,
+            "expires_at": expires_at,
+        });
         let path = state.join("imsgd-send-grant.json");
         std::fs::write(&path, serde_json::to_vec(&body).unwrap()).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
     }
 
+    fn consume_ok(state: &Path) -> Result<()> {
+        consume_send_grant_file(state, "draft-1", "send_message", "default", "hash-1")
+    }
+
     #[test]
     fn send_grant_consume_is_single_use() {
         let state = temp_state();
-        write_grant(
-            &state,
-            "draft-1",
-            unix_now_secs().saturating_add(60),
-            0o600,
-        );
-        consume_send_grant_file(&state, "draft-1").unwrap();
-        let err = consume_send_grant_file(&state, "draft-1").unwrap_err();
+        write_grant(&state, "draft-1", unix_now_secs().saturating_add(60), 0o600);
+        consume_ok(&state).unwrap();
+        let err = consume_ok(&state).unwrap_err();
         assert_eq!(err.body.code, "IMSG_APPROVAL_REQUIRED");
+    }
+
+    #[test]
+    fn send_grant_action_mismatch_does_not_consume() {
+        let state = temp_state();
+        write_grant(&state, "draft-1", unix_now_secs().saturating_add(60), 0o600);
+        let err =
+            consume_send_grant_file(&state, "draft-1", "react", "default", "hash-1").unwrap_err();
+        assert_eq!(err.body.code, "IMSG_APPROVAL_INVALID");
+        assert!(state.join("imsgd-send-grant.json").exists());
+    }
+
+    #[test]
+    fn send_grant_serial_mismatch_does_not_consume() {
+        let state = temp_state();
+        write_grant(&state, "draft-1", unix_now_secs().saturating_add(60), 0o600);
+        let err =
+            consume_send_grant_file(&state, "draft-1", "send_message", "other-serial", "hash-1")
+                .unwrap_err();
+        assert_eq!(err.body.code, "IMSG_APPROVAL_INVALID");
+        assert!(state.join("imsgd-send-grant.json").exists());
+    }
+
+    #[test]
+    fn send_grant_hash_mismatch_does_not_consume() {
+        let state = temp_state();
+        write_grant(&state, "draft-1", unix_now_secs().saturating_add(60), 0o600);
+        let err =
+            consume_send_grant_file(&state, "draft-1", "send_message", "default", "other-hash")
+                .unwrap_err();
+        assert_eq!(err.body.code, "IMSG_APPROVAL_INVALID");
+        assert!(state.join("imsgd-send-grant.json").exists());
     }
 
     #[test]
@@ -1263,7 +1443,7 @@ mod tests {
         std::fs::write(&target, serde_json::to_vec(&body).unwrap()).unwrap();
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
         symlink(&target, state.join("imsgd-send-grant.json")).unwrap();
-        let err = consume_send_grant_file(&state, "draft-1").unwrap_err();
+        let err = consume_ok(&state).unwrap_err();
         assert_eq!(err.body.code, "IMSG_APPROVAL_INVALID");
         assert!(err.body.message.contains("symlink"));
     }
@@ -1271,13 +1451,8 @@ mod tests {
     #[test]
     fn send_grant_wrong_mode_is_refused() {
         let state = temp_state();
-        write_grant(
-            &state,
-            "draft-1",
-            unix_now_secs().saturating_add(60),
-            0o644,
-        );
-        let err = consume_send_grant_file(&state, "draft-1").unwrap_err();
+        write_grant(&state, "draft-1", unix_now_secs().saturating_add(60), 0o644);
+        let err = consume_ok(&state).unwrap_err();
         assert_eq!(err.body.code, "IMSG_APPROVAL_INVALID");
         assert!(err.body.message.contains("0600"));
     }
@@ -1291,8 +1466,49 @@ mod tests {
             unix_now_secs().saturating_add(crate::approvals::DRAFT_TTL_SECS + 60),
             0o600,
         );
-        let err = consume_send_grant_file(&state, "draft-1").unwrap_err();
+        let err = consume_ok(&state).unwrap_err();
         assert_eq!(err.body.code, "IMSG_APPROVAL_INVALID");
         assert!(err.body.message.contains("10 minutes"));
+    }
+
+    fn seed_ledger(state: &Path) {
+        let path = state.join("attempt_ledger.json");
+        std::fs::write(&path, b"{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[test]
+    fn operator_login_and_register_loops_stay_on_the_private_channel() {
+        let state = temp_state();
+        seed_ledger(&state);
+        let daemon = Daemon::start(DaemonConfig {
+            state_dir: state.clone(),
+            runtime_dir: state.join("run"),
+            mock: true,
+        })
+        .unwrap();
+        daemon
+            .call("operator.login", json!({}))
+            .expect("first login");
+        assert_eq!(daemon.mock_login_calls(), 1);
+        let err = daemon.call("operator.login", json!({})).unwrap_err();
+        assert!(
+            err.body.message.contains("refusing fresh login")
+                || err.body.code == "IMSG_LOGIN_COOLDOWN"
+        );
+        assert_eq!(daemon.mock_login_calls(), 1);
+
+        daemon
+            .call("operator.register", json!({}))
+            .expect("first register");
+        assert_eq!(daemon.mock_register_calls(), 1);
+        let err = daemon.call("operator.register", json!({})).unwrap_err();
+        assert_eq!(err.body.code, "IMSG_REGISTER_REFUSED_REDUNDANT");
+        assert_eq!(daemon.mock_register_calls(), 1);
+
+        let err = daemon
+            .call("operator.register", json!({"force": true}))
+            .unwrap_err();
+        assert_eq!(err.body.code, "IMSG_REGISTER_APPROVAL_REQUIRED");
     }
 }

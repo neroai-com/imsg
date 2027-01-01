@@ -37,7 +37,7 @@ const COOKBOOK: &[(&str, &str)] = &[
 /// Resolve the daemon socket path.
 pub fn daemon_socket() -> Result<PathBuf, String> {
     let state = resolve_state_dir().map_err(|e| e.to_string())?;
-    let runtime = resolve_runtime_dir(&state);
+    let runtime = resolve_runtime_dir(&state).map_err(|e| e.to_string())?;
     Ok(socket_path(&runtime))
 }
 

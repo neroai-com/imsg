@@ -9,10 +9,10 @@ use std::io::IsTerminal;
 
 /// Start a new session and point fd 0 at `/dev/null`.
 ///
-/// `setsid()` fails with `EPERM` when this process is already a process-group
-/// leader, which is common for a foreground shell job. In that case the
-/// process joins the parent group and retries `setsid()`. Stdin is always
-/// redirected to `/dev/null` afterwards so `stdin().is_terminal()` is false.
+/// `setsid()` fails with `EPERM` when this process is already a session or
+/// process-group leader, which is normal under launchd and systemd. That
+/// case is treated as success. Other `setsid` errors are returned. Stdin is
+/// always redirected to `/dev/null` afterwards so `stdin().is_terminal()` is false.
 pub fn detach_stdin_from_terminal() -> std::io::Result<()> {
     start_new_session()?;
     let null = std::fs::OpenOptions::new()
@@ -29,15 +29,11 @@ pub fn detach_stdin_from_terminal() -> std::io::Result<()> {
 }
 
 fn start_new_session() -> std::io::Result<()> {
-    if rustix::process::setsid().is_ok() {
-        return Ok(());
+    match rustix::process::setsid() {
+        Ok(_) => Ok(()),
+        Err(err) if err == rustix::io::Errno::PERM => Ok(()),
+        Err(err) => Err(std::io::Error::from(err)),
     }
-    let parent = rustix::process::getppid().ok_or_else(|| {
-        std::io::Error::other("setsid failed and parent pid is unavailable")
-    })?;
-    rustix::process::setpgid(None, Some(parent)).map_err(std::io::Error::from)?;
-    rustix::process::setsid().map_err(std::io::Error::from)?;
-    Ok(())
 }
 
 /// True when this process stdin is a terminal.

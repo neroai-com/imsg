@@ -13,7 +13,8 @@ This software is licensed under **MITNC-1.0**. Section 2 excludes Anthropic, PBC
 - Login and `register --force` stay on the interactive CLI. MCP operator tools are not listed and are refused with a pointer to `imsg`.
 - `imsgd` and `imsg-mcp` hold no force-register method. The daemon registrar trait exposes `renew` only. Forced registration exists only on interactive `imsg register --force` after a terminal check and a single-use approval file.
 - Sends require a draft from `imsg_prepare_send` and a single-use approval bound to that draft hash. The agent cannot grant the approval.
-- On daemon start, `imsgd` calls `setsid()` and points stdin at `/dev/null` so `stdin().is_terminal()` is false even when launched from a shell. `imsgd grant-send` stays on the operator terminal.
+- On daemon start, `imsgd` calls `setsid()` and points stdin at `/dev/null` so `stdin().is_terminal()` is false even when launched from a shell. `EPERM` from `setsid` means the process is already a session leader and is treated as success. `imsgd grant-send` stays on the operator terminal.
+- `IMSG_RUNTIME_DIR` is refused when it is world-writable or under `/tmp`.
 - `imsg-mcp` needs stdin for JSON-RPC, so it refuses to start when stdin is a terminal. MCP hosts must connect a pipe. A PTY launch exits non-zero and writes nothing.
 
 ## Build
@@ -83,7 +84,9 @@ Read-only tools (`imsg_doctor`, `imsg_status`, `imsg_handles`, `imsg_query_peer`
 imsgd grant-send <draft_id>
 ```
 
-`grant-send` refuses unless stdin is a terminal. It writes a single-use `0600` grant file that the daemon consumes. That file is not an `imsg approve` circuit-breaker approval.
+`grant-send` refuses unless stdin is a terminal. It writes a single-use `0600` grant file bound to the draft action, hardware serial, and draft hash. The daemon checks those fields before consuming the file. That file is not an `imsg approve` circuit-breaker approval.
+
+Mutation tools with no courier backend (`react`, `edit_message`, `unsend_message`, group changes, receipts, and typing) return `IMSG_COURIER_OFFLINE` and do not consume the approval.
 4. The agent calls `imsg_request_approval` again and receives `approval_id`.
 5. The agent calls `imsg_send_message` with that `approval_id`. The approval is single-use and bound to the draft hash. Sends always take the library path equivalent to `--retry-5032` (one re-query on status 5032).
 

@@ -36,22 +36,65 @@ pub fn resolve_state_dir() -> Result<PathBuf> {
             return Ok(legacy);
         }
     }
-    LocalStore::default_state_dir().map_err(|e| DaemonError::new("IMSG_NOT_CONFIGURED", e.to_string(), false))
+    LocalStore::default_state_dir()
+        .map_err(|e| DaemonError::new("IMSG_NOT_CONFIGURED", e.to_string(), false))
 }
 
 /// Runtime directory for the Unix socket. Never `/tmp`.
-pub fn resolve_runtime_dir(state_dir: &Path) -> PathBuf {
+pub fn resolve_runtime_dir(state_dir: &Path) -> Result<PathBuf> {
     if let Ok(explicit) = std::env::var("IMSG_RUNTIME_DIR") {
         if !explicit.trim().is_empty() {
-            return PathBuf::from(explicit);
+            let dir = PathBuf::from(explicit);
+            refuse_unsafe_runtime_dir(&dir)?;
+            return Ok(dir);
         }
     }
     if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
         if !xdg.trim().is_empty() {
-            return PathBuf::from(xdg).join("imsg");
+            return Ok(PathBuf::from(xdg).join("imsg"));
         }
     }
-    state_dir.join("run")
+    Ok(state_dir.join("run"))
+}
+
+fn refuse_unsafe_runtime_dir(dir: &Path) -> Result<()> {
+    let raw = dir.to_path_buf();
+    let canon = dir.canonicalize().unwrap_or(raw);
+    if path_is_under_tmp(&canon) || path_is_under_tmp(dir) {
+        return Err(DaemonError::new(
+            "IMSG_INVALID_ARGUMENT",
+            "IMSG_RUNTIME_DIR must not be under /tmp",
+            false,
+        ));
+    }
+    if dir.exists() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dir)
+            .map_err(|e| {
+                DaemonError::new(
+                    "IMSG_INVALID_ARGUMENT",
+                    format!("stat runtime dir: {e}"),
+                    false,
+                )
+            })?
+            .permissions()
+            .mode();
+        if mode & 0o002 != 0 {
+            return Err(DaemonError::new(
+                "IMSG_INVALID_ARGUMENT",
+                "IMSG_RUNTIME_DIR is world-writable",
+                false,
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn path_is_under_tmp(path: &Path) -> bool {
+    path == Path::new("/tmp")
+        || path.starts_with("/tmp/")
+        || path == Path::new("/private/tmp")
+        || path.starts_with("/private/tmp/")
 }
 
 pub fn socket_path(runtime_dir: &Path) -> PathBuf {
@@ -83,7 +126,9 @@ pub fn ensure_dir_0700(dir: &Path) -> Result<()> {
                 .recursive(true)
                 .mode(0o700)
                 .create(dir)
-                .map_err(|e| DaemonError::new("IMSG_INVALID_ARGUMENT", format!("create dir: {e}"), false))?;
+                .map_err(|e| {
+                    DaemonError::new("IMSG_INVALID_ARGUMENT", format!("create dir: {e}"), false)
+                })?;
         }
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(|e| {
             DaemonError::new("IMSG_INVALID_ARGUMENT", format!("chmod 0700: {e}"), false)
@@ -131,7 +176,11 @@ pub fn verify_secret_modes(state_dir: &Path) -> Result<()> {
             return Ok(());
         }
         let entries = std::fs::read_dir(state_dir).map_err(|e| {
-            DaemonError::new("IMSG_INVALID_ARGUMENT", format!("read state dir: {e}"), false)
+            DaemonError::new(
+                "IMSG_INVALID_ARGUMENT",
+                format!("read state dir: {e}"),
+                false,
+            )
         })?;
         for entry in entries.flatten() {
             let path = entry.path();

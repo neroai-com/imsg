@@ -43,21 +43,46 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
         };
-        return match write_send_grant_file(&state_dir, draft_id) {
-            Ok(()) => {
-                let runtime = resolve_runtime_dir(&state_dir);
-                let sock = socket_path(&runtime);
-                match imsgd::rpc_call(&sock, "operator.grant_send", serde_json::json!({"draft_id": draft_id})) {
-                    Ok(v) => {
-                        println!("{v}");
-                        ExitCode::SUCCESS
-                    }
-                    Err(e) => {
-                        eprintln!("{e}");
-                        ExitCode::from(1)
-                    }
-                }
+        let runtime = match resolve_runtime_dir(&state_dir) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(1);
             }
+        };
+        let sock = socket_path(&runtime);
+        let draft = match imsgd::rpc_call(
+            &sock,
+            "get_draft",
+            serde_json::json!({"draft_id": draft_id}),
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(1);
+            }
+        };
+        let action = draft.get("action").and_then(|v| v.as_str()).unwrap_or("");
+        let draft_hash = draft
+            .get("draft_hash")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let serial = imsgd::backend::hardware_serial(&state_dir);
+        return match write_send_grant_file(&state_dir, draft_id, action, &serial, draft_hash) {
+            Ok(()) => match imsgd::rpc_call(
+                &sock,
+                "operator.grant_send",
+                serde_json::json!({"draft_id": draft_id}),
+            ) {
+                Ok(v) => {
+                    println!("{v}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    ExitCode::from(1)
+                }
+            },
             Err(e) => {
                 eprintln!("{e}");
                 ExitCode::from(1)
