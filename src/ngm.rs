@@ -790,8 +790,7 @@ mod tests {
         let prekey_before = id.build_prekey_data().unwrap();
         assert_eq!(prekey_before.len(), PREKEY_DATA_LEN);
 
-        let dir = std::env::temp_dir().join(format!("imsg-ngm-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::test_scratch_dir("imsg-ngm-test");
         let path = dir.join("ngm_identity.json");
         id.save_json(&path).unwrap();
 

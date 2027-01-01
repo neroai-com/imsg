@@ -12,12 +12,51 @@ fn test_state_root() -> PathBuf {
     let root = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".into()))
         .join(".cache")
         .join("imsgd-tests");
-    std::fs::create_dir_all(&root).unwrap();
-    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    if let Some(parent) = root.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    match std::fs::create_dir(&root) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(err) => panic!("create shared test root {}: {err}", root.display()),
+    }
     root
 }
 
-fn temp_state() -> PathBuf {
+struct TempState(PathBuf);
+
+impl TempState {
+    fn to_path_buf(&self) -> PathBuf {
+        self.0.clone()
+    }
+}
+
+impl std::ops::Deref for TempState {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for TempState {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<std::ffi::OsStr> for TempState {
+    fn as_ref(&self) -> &std::ffi::OsStr {
+        self.0.as_os_str()
+    }
+}
+
+impl Drop for TempState {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn temp_state() -> TempState {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -25,7 +64,7 @@ fn temp_state() -> PathBuf {
     let dir = test_state_root().join(format!("imsgd-test-{nanos}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
+    TempState(dir)
 }
 
 fn runtime_dir(state: &Path) -> PathBuf {
@@ -54,6 +93,13 @@ impl ChildGuard {
             let _ = child.wait();
         }
         self.0 = None;
+    }
+
+    fn take_stderr(&mut self) -> std::process::ChildStderr {
+        self.0
+            .as_mut()
+            .and_then(|child| child.stderr.take())
+            .expect("child stderr")
     }
 }
 
@@ -476,7 +522,7 @@ fn second_imsgd_fails_on_the_lock() {
     seed_ledger(&state);
     let _first = start_mock(&state);
     match Daemon::start(DaemonConfig {
-        state_dir: state.clone(),
+        state_dir: state.to_path_buf(),
         runtime_dir: state.join("run2"),
         mock: true,
     }) {
@@ -657,7 +703,7 @@ fn insecure_baa_url_fails_start() {
     )
     .unwrap();
     match Daemon::start(DaemonConfig {
-        state_dir: state.clone(),
+        state_dir: state.to_path_buf(),
         runtime_dir: state.join("run"),
         mock: true,
     }) {
@@ -749,7 +795,7 @@ fn permissive_secret_file_fails_start() {
     )
     .unwrap();
     match Daemon::start(DaemonConfig {
-        state_dir: state.clone(),
+        state_dir: state.to_path_buf(),
         runtime_dir: state.join("run"),
         mock: true,
     }) {
@@ -1147,4 +1193,95 @@ fn unimplemented_mutations_return_offline_without_consuming_approval() {
     )
     .unwrap_err();
     assert_eq!(typing.body.code, "IMSG_COURIER_OFFLINE");
+}
+
+#[test]
+fn grant_send_prints_preview_before_the_yn_prompt() {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+
+    let state = temp_state();
+    seed_registered(&state);
+    let daemon = start_mock(&state);
+    let body = "preview-before-prompt-body";
+    let draft = rpc_call(
+        &daemon.socket_path,
+        "prepare_send",
+        json!({
+            "to": ["tel:+15550100"],
+            "text": body,
+            "subject": "preview-before-prompt-subject"
+        }),
+    )
+    .unwrap();
+    let draft_id = draft["draft_id"].as_str().unwrap().to_string();
+    rpc_call(
+        &daemon.socket_path,
+        "request_approval",
+        json!({"draft_id": draft_id}),
+    )
+    .unwrap();
+
+    let (mut master, slave) = open_pty_pair();
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_imsgd"))
+        .args(["grant-send", &draft_id])
+        .env_remove("XDG_RUNTIME_DIR")
+        .env("IMSG_STATE_DIR", &state)
+        .env("IMSG_RUNTIME_DIR", state.join("run"))
+        .stdin(slave)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("grant-send under pty");
+    let mut child = ChildGuard::new(child);
+    let mut stderr = child.take_stderr();
+    let mut seen = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match stderr.read(&mut byte) {
+            Ok(0) => panic!(
+                "grant-send exited before the y/N prompt: {}",
+                String::from_utf8_lossy(&seen)
+            ),
+            Ok(_) => {
+                seen.push(byte[0]);
+                let text = String::from_utf8_lossy(&seen);
+                if text.contains("Grant this send? [y/N]") {
+                    break;
+                }
+            }
+            Err(err) => panic!("read grant-send stderr: {err}"),
+        }
+    }
+    let before_answer = String::from_utf8_lossy(&seen);
+    let preview_at = before_answer
+        .find(body)
+        .unwrap_or_else(|| panic!("preview body missing before prompt: {before_answer:?}"));
+    let prompt_at = before_answer
+        .find("Grant this send? [y/N]")
+        .expect("prompt");
+    assert!(
+        preview_at < prompt_at,
+        "preview must be printed before the y/N prompt: {before_answer:?}"
+    );
+    assert!(
+        before_answer.contains("preview-before-prompt-subject"),
+        "preview subject missing before prompt: {before_answer:?}"
+    );
+    let recipient_at = before_answer
+        .find("tel:+15550100")
+        .or_else(|| before_answer.find("+15550100"))
+        .unwrap_or_else(|| panic!("preview recipient missing before prompt: {before_answer:?}"));
+    assert!(
+        recipient_at < prompt_at,
+        "preview recipient must appear before the y/N prompt: {before_answer:?}"
+    );
+    master.write_all(b"n\n").expect("decline grant on pty");
+    let declined = child.wait_with_output().expect("grant-send decline output");
+    assert!(
+        !declined.status.success(),
+        "grant-send must not mint without y: {declined:?}"
+    );
+    assert!(!state.join("imsgd-send-grant.json").exists());
+    assert!(daemon.mock_sends().is_empty());
 }

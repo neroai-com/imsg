@@ -1098,6 +1098,13 @@ fn read_grant_nofollow(path: &Path) -> Result<Vec<u8>> {
     read_grant_nofollow_uid(path, rustix::process::geteuid().as_raw())
 }
 
+fn open_grant_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(imsg::store::unix_nofollow_flag())
+        .open(path)
+}
+
 fn refuse_grant_owner(file_uid: u32, expected_uid: u32) -> Result<()> {
     if file_uid != expected_uid {
         return Err(DaemonError::new(
@@ -1110,20 +1117,16 @@ fn refuse_grant_owner(file_uid: u32, expected_uid: u32) -> Result<()> {
 }
 
 fn read_grant_nofollow_uid(path: &Path, expected_uid: u32) -> Result<Vec<u8>> {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(imsg::store::unix_nofollow_flag())
-        .open(path)
-        .map_err(|e| {
-            DaemonError::new(
-                "IMSG_APPROVAL_REQUIRED",
-                format!(
-                    "missing or unreadable send-grant file {}: {e}",
-                    path.display()
-                ),
-                false,
-            )
-        })?;
+    let file = open_grant_nofollow(path).map_err(|e| {
+        DaemonError::new(
+            "IMSG_APPROVAL_REQUIRED",
+            format!(
+                "missing or unreadable send-grant file {}: {e}",
+                path.display()
+            ),
+            false,
+        )
+    })?;
     let meta = file.metadata().map_err(|e| {
         DaemonError::new(
             "IMSG_APPROVAL_INVALID",
@@ -1579,7 +1582,45 @@ mod tests {
     use super::*;
     use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 
-    fn temp_state() -> PathBuf {
+    struct TempState(PathBuf);
+
+    impl TempState {
+        fn to_path_buf(&self) -> PathBuf {
+            self.0.clone()
+        }
+    }
+
+    impl std::ops::Deref for TempState {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl AsRef<Path> for TempState {
+        fn as_ref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempState {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn ensure_shared_test_root(root: &Path) {
+        if let Some(parent) = root.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        match std::fs::create_dir(root) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => panic!("create shared test root {}: {err}", root.display()),
+        }
+    }
+
+    fn temp_state() -> TempState {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -1587,12 +1628,11 @@ mod tests {
         let root = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".into()))
             .join(".cache")
             .join("imsgd-tests");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        ensure_shared_test_root(&root);
         let dir = root.join(format!("imsgd-grant-{}-{}", std::process::id(), nanos));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        dir
+        TempState(dir)
     }
 
     fn write_grant(state: &Path, draft_id: &str, expires_at: u64, mode: u32) {
@@ -1682,7 +1722,7 @@ mod tests {
         let link = state.join("imsgd-send-grant.json");
         symlink(&target, &link).unwrap();
         let daemon = Daemon::start(DaemonConfig {
-            state_dir: state.clone(),
+            state_dir: state.to_path_buf(),
             runtime_dir: state.join("run"),
             mock: true,
         })
@@ -1707,7 +1747,7 @@ mod tests {
         let link = state.join("sneaky-link");
         symlink(&target, &link).unwrap();
         let err = match Daemon::start(DaemonConfig {
-            state_dir: state.clone(),
+            state_dir: state.to_path_buf(),
             runtime_dir: state.join("run"),
             mock: true,
         }) {
@@ -1727,7 +1767,7 @@ mod tests {
 
         std::fs::remove_file(&link).unwrap();
         let daemon = Daemon::start(DaemonConfig {
-            state_dir: state.clone(),
+            state_dir: state.to_path_buf(),
             runtime_dir: state.join("run"),
             mock: true,
         })
@@ -1790,6 +1830,32 @@ mod tests {
     }
 
     #[test]
+    fn grant_nofollow_open_rejects_symlink_with_eloop() {
+        assert_eq!(
+            imsg::store::unix_nofollow_flag(),
+            libc::O_NOFOLLOW,
+            "production O_NOFOLLOW must match libc::O_NOFOLLOW"
+        );
+        let state = temp_state();
+        let target = state.join("grant-target.json");
+        std::fs::write(&target, b"{}").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = state.join("grant-nofollow-link.json");
+        symlink(&target, &link).unwrap();
+        let raw = open_grant_nofollow(&link).unwrap_err();
+        assert_eq!(raw.raw_os_error(), Some(libc::ELOOP));
+        let err = read_grant_nofollow(&link).unwrap_err();
+        assert_eq!(err.body.code, "IMSG_APPROVAL_REQUIRED");
+        assert!(
+            err.body
+                .message
+                .contains(&format!("os error {}", libc::ELOOP)),
+            "{}",
+            err.body.message
+        );
+    }
+
+    #[test]
     fn send_grant_wrong_mode_is_refused() {
         let state = temp_state();
         let daemon = start_grant_daemon(&state);
@@ -1827,7 +1893,7 @@ mod tests {
         let state = temp_state();
         seed_ledger(&state);
         let daemon = Daemon::start(DaemonConfig {
-            state_dir: state.clone(),
+            state_dir: state.to_path_buf(),
             runtime_dir: state.join("run"),
             mock: true,
         })
@@ -1900,14 +1966,80 @@ mod tests {
         file_uid.wrapping_add(1)
     }
 
+    fn assert_tmp_grant_dir_refused(dir: &Path) {
+        struct RemoveOnDrop(PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = RemoveOnDrop(dir.to_path_buf());
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let err = refuse_grant_dir(dir).unwrap_err();
+        assert!(
+            err.body.message.contains("/tmp"),
+            "{}: {}",
+            dir.display(),
+            err.body.message
+        );
+    }
+
     #[test]
     fn grant_dir_under_tmp_is_refused() {
-        let dir = std::env::temp_dir().join(format!("imsgd-tmp-grant-{}", std::process::id()));
+        let dir = PathBuf::from(format!("/tmp/imsgd-tmp-grant-{}", std::process::id()));
+        assert_tmp_grant_dir_refused(&dir);
+        #[cfg(target_os = "macos")]
+        {
+            let private = PathBuf::from(format!(
+                "/private/tmp/imsgd-tmp-grant-{}",
+                std::process::id()
+            ));
+            assert_tmp_grant_dir_refused(&private);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_temp_dir_grant_dir_0700_is_accepted() {
+        let dir =
+            std::env::temp_dir().join(format!("imsgd-macos-temp-grant-{}", std::process::id()));
+        struct RemoveOnDrop(PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = RemoveOnDrop(dir.clone());
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(dir.starts_with(std::env::temp_dir()), "{}", dir.display());
+        refuse_grant_dir(&dir).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_temp_dir_grant_dir_0755_is_refused_by_mode() {
+        let dir = std::env::temp_dir().join(format!(
+            "imsgd-macos-temp-grant-mode-{}",
+            std::process::id()
+        ));
+        struct RemoveOnDrop(PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = RemoveOnDrop(dir.clone());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         let err = refuse_grant_dir(&dir).unwrap_err();
-        assert!(err.body.message.contains("/tmp"));
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(err.body.code, "IMSG_INVALID_ARGUMENT");
+        assert!(
+            err.body.message.contains("must be 0700") && err.body.message.contains("755"),
+            "{}",
+            err.body.message
+        );
     }
 
     #[test]
@@ -1923,12 +2055,20 @@ mod tests {
         let root = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".into()))
             .join(".cache")
             .join("imsgd-tests");
-        std::fs::create_dir_all(&root).unwrap();
+        ensure_shared_test_root(&root);
         let parent = root.join(format!(
             "imsgd-ww-parent-{}-{}",
             std::process::id(),
             unix_now_secs()
         ));
+        struct RemoveOnDrop(PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = RemoveOnDrop(parent.clone());
         std::fs::create_dir_all(&parent).unwrap();
         std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o777)).unwrap();
         let state = parent.join("state");
@@ -1947,8 +2087,6 @@ mod tests {
                 err.body.message
             ),
         }
-        let _ = std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700));
-        let _ = std::fs::remove_dir_all(&parent);
     }
 
     #[test]
@@ -1960,7 +2098,7 @@ mod tests {
         std::fs::write(&leftover, b"{}").unwrap();
         std::fs::set_permissions(&leftover, std::fs::Permissions::from_mode(0o600)).unwrap();
         let daemon = Daemon::start(DaemonConfig {
-            state_dir: state.clone(),
+            state_dir: state.to_path_buf(),
             runtime_dir: state.join("run"),
             mock: true,
         })
@@ -1976,7 +2114,7 @@ mod tests {
         seed_ledger(&state);
         write_grant(&state, "draft-1", unix_now_secs().saturating_add(60), 0o600);
         let daemon = Daemon::start(DaemonConfig {
-            state_dir: state.clone(),
+            state_dir: state.to_path_buf(),
             runtime_dir: state.join("run"),
             mock: true,
         })
@@ -1990,14 +2128,14 @@ mod tests {
         let state = temp_state();
         seed_ledger(&state);
         let first = Daemon::start(DaemonConfig {
-            state_dir: state.clone(),
+            state_dir: state.to_path_buf(),
             runtime_dir: state.join("run"),
             mock: true,
         })
         .expect("first start");
         write_grant(&state, "draft-1", unix_now_secs().saturating_add(60), 0o600);
         match Daemon::start(DaemonConfig {
-            state_dir: state.clone(),
+            state_dir: state.to_path_buf(),
             runtime_dir: state.join("run2"),
             mock: true,
         }) {
@@ -2017,7 +2155,7 @@ mod tests {
         std::fs::write(&path, b"not-json").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         let daemon = Daemon::start(DaemonConfig {
-            state_dir: state.clone(),
+            state_dir: state.to_path_buf(),
             runtime_dir: state.join("run"),
             mock: true,
         })
@@ -2040,7 +2178,7 @@ mod tests {
         std::fs::write(&path, b"not-json").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         let first = Daemon::start(DaemonConfig {
-            state_dir: state.clone(),
+            state_dir: state.to_path_buf(),
             runtime_dir: state.join("run"),
             mock: true,
         })
@@ -2053,7 +2191,7 @@ mod tests {
         });
         assert!(aside, "first startup must leave the aside file");
         let second = Daemon::start(DaemonConfig {
-            state_dir: state.clone(),
+            state_dir: state.to_path_buf(),
             runtime_dir: state.join("run"),
             mock: true,
         })
@@ -2093,7 +2231,7 @@ mod tests {
         std::fs::set_permissions(&outbox, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::write(outbox.join("note.txt"), b"courier-bytes").unwrap();
         let daemon = Daemon::start(DaemonConfig {
-            state_dir: state.clone(),
+            state_dir: state.to_path_buf(),
             runtime_dir: state.join("run"),
             mock: true,
         })

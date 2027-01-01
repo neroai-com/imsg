@@ -497,10 +497,7 @@ mod tests {
 
     #[test]
     fn state_roundtrip_preserves_sessions() {
-        let dir = std::env::temp_dir().join(format!(
-            "imsg-client-state-test-{}",
-            std::process::id()
-        ));
+        let dir = crate::test_scratch_dir("imsg-client-state-test");
         let path = dir.join("state.json");
         let mut client = Client::new();
         client.login = Some(LoginSession {
@@ -546,7 +543,7 @@ mod tests {
         assert_eq!(ck.cloud_kit_token, "cktoken");
         assert_eq!(ck.ids_auth_token.as_deref(), Some("ids"));
         assert!(ck.ids_profile_id.is_none());
-        std::fs::remove_file(&path).ok();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -566,8 +563,7 @@ mod tests {
         assert!(c.cloudkit_keychain_client().is_err());
         assert!(c.get_handles().is_err());
 
-        let dir = std::env::temp_dir().join(format!("imsg-client-store-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::test_scratch_dir("imsg-client-store");
         let mut store = c.open_store(&dir).unwrap();
         store.set_sync_token("z", b"tok");
         store.save().unwrap();

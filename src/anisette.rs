@@ -555,9 +555,8 @@ mod tests {
 
     #[test]
     fn direct_anisette_save_load_and_otp_generation() {
-        let dir = std::env::temp_dir().join(format!("imsg-ani-test-{}", std::process::id()));
+        let dir = crate::test_scratch_dir("imsg-ani-test");
         let path = dir.join("direct-state.json");
-        let _ = std::fs::remove_file(&path);
 
         let prov = DirectProvisioned {
             metadata: vec![0x42; 0x190],

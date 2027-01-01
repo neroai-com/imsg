@@ -8,7 +8,34 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-fn temp_state() -> PathBuf {
+struct TempState(PathBuf);
+
+impl std::ops::Deref for TempState {
+    type Target = std::path::Path;
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl AsRef<std::path::Path> for TempState {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl AsRef<std::ffi::OsStr> for TempState {
+    fn as_ref(&self) -> &std::ffi::OsStr {
+        self.0.as_os_str()
+    }
+}
+
+impl Drop for TempState {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn temp_state() -> TempState {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -16,15 +43,21 @@ fn temp_state() -> PathBuf {
     let root = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".into()))
         .join(".cache")
         .join("imsgd-tests");
-    std::fs::create_dir_all(&root).unwrap();
-    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    if let Some(parent) = root.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    match std::fs::create_dir(&root) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(err) => panic!("create shared test root {}: {err}", root.display()),
+    }
     let dir = root.join(format!("imsg-mcp-test-{nanos}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     let ledger = dir.join("attempt_ledger.json");
     std::fs::write(&ledger, b"{}").unwrap();
     std::fs::set_permissions(&ledger, std::fs::Permissions::from_mode(0o600)).unwrap();
-    dir
+    TempState(dir)
 }
 
 fn start_mock(state: &std::path::Path) -> Daemon {

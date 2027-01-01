@@ -39,6 +39,8 @@ export IMSG_STATE_DIR="$HOME/.local/share/imsg"
 ./target/debug/imsgd
 ```
 
+Do not use `$TMPDIR` as the state directory or the grant directory. macOS periodically purges `$TMPDIR`.
+
 On start the daemon:
 
 1. Refuses to run if the state directory is inside a Git work tree.

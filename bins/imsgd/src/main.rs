@@ -6,7 +6,9 @@ use std::env;
 use std::process::ExitCode;
 
 fn print_grant_preview(draft: &serde_json::Value) {
+    use std::io::Write;
     eprint!("{}", format_grant_preview(draft));
+    let _ = std::io::stderr().flush();
 }
 
 fn main() -> ExitCode {
