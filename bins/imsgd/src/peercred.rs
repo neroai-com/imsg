@@ -45,13 +45,16 @@ fn peer_uid_impl(stream: &UnixStream) -> std::io::Result<u32> {
 
 /// Require the peer uid to equal the daemon uid.
 pub fn authorize_peer(stream: &UnixStream) -> Result<u32> {
-    authorize_uids(peer_uid(stream).map_err(|e| {
-        DaemonError::new(
-            "IMSG_INVALID_ARGUMENT",
-            format!("peer credential read failed: {e}"),
-            false,
-        )
-    })?, daemon_uid())
+    authorize_uids(
+        peer_uid(stream).map_err(|e| {
+            DaemonError::new(
+                "IMSG_INVALID_ARGUMENT",
+                format!("peer credential read failed: {e}"),
+                false,
+            )
+        })?,
+        daemon_uid(),
+    )
 }
 
 /// Pure uid check used by the accept path and tests.
@@ -89,5 +92,13 @@ mod tests {
         let uid = peer_uid(&a).unwrap();
         assert_eq!(uid, daemon_uid());
         authorize_peer(&a).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_getpeereid_reports_the_local_peer_uid() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        let uid = peer_uid(&a).expect("getpeereid / LOCAL_PEERCRED");
+        assert_eq!(uid, daemon_uid());
     }
 }

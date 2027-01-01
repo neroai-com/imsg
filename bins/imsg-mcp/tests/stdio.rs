@@ -8,7 +8,37 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-fn temp_state() -> PathBuf {
+struct TempState(PathBuf);
+
+impl std::ops::Deref for TempState {
+    type Target = std::path::Path;
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl AsRef<std::path::Path> for TempState {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl AsRef<std::ffi::OsStr> for TempState {
+    fn as_ref(&self) -> &std::ffi::OsStr {
+        self.0.as_os_str()
+    }
+}
+
+impl Drop for TempState {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+        if let Some(parent) = self.0.parent() {
+            let _ = std::fs::remove_dir(parent);
+        }
+    }
+}
+
+fn temp_state() -> TempState {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -24,7 +54,7 @@ fn temp_state() -> PathBuf {
     let ledger = dir.join("attempt_ledger.json");
     std::fs::write(&ledger, b"{}").unwrap();
     std::fs::set_permissions(&ledger, std::fs::Permissions::from_mode(0o600)).unwrap();
-    dir
+    TempState(dir)
 }
 
 fn start_mock(state: &std::path::Path) -> Daemon {

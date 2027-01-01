@@ -286,7 +286,7 @@ pub fn format_grant_preview(draft: &serde_json::Value) -> String {
     }
     if let Some(payload) = preview.get("payload") {
         out.push_str("  payload: ");
-        push_preview_value(&mut out, payload);
+        out.push_str(&preview_payload_json(payload));
         out.push('\n');
     }
     match preview.get("attachments").and_then(|v| v.as_array()) {
@@ -313,33 +313,8 @@ pub fn format_grant_preview(draft: &serde_json::Value) -> String {
     escape_preview_text(&out)
 }
 
-fn push_preview_value(out: &mut String, value: &serde_json::Value) {
-    match value {
-        serde_json::Value::String(text) => out.push_str(text),
-        serde_json::Value::Array(items) => {
-            out.push('[');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                push_preview_value(out, item);
-            }
-            out.push(']');
-        }
-        serde_json::Value::Object(map) => {
-            out.push('{');
-            for (i, (key, item)) in map.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                out.push_str(key);
-                out.push_str(": ");
-                push_preview_value(out, item);
-            }
-            out.push('}');
-        }
-        other => out.push_str(&other.to_string()),
-    }
+fn preview_payload_json(payload: &serde_json::Value) -> String {
+    serde_json::to_string(payload).unwrap_or_else(|_| "null".into())
 }
 
 fn is_bidi_or_separator(code: u32) -> bool {
@@ -453,8 +428,16 @@ pub fn refuse_grant_dir(dir: &Path) -> Result<()> {
 }
 
 fn path_is_under_tmp(path: &Path) -> bool {
-    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    path_is_under_tmp_root(path) || path_is_under_tmp_root(&canon)
+    if path_is_under_tmp_root(path) {
+        return true;
+    }
+    match path.canonicalize() {
+        Ok(canon) => path_is_under_tmp_root(&canon),
+        // Missing paths are not yet created. Any other canonicalize error
+        // (including a symlink loop) is treated as under tmp and refused.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
 }
 
 fn path_is_under_tmp_root(path: &Path) -> bool {
@@ -744,6 +727,7 @@ mod tests {
         let state = root.join(format!("xdg-fallback-state-{nanos}-{}", std::process::id()));
         std::fs::create_dir_all(&state).unwrap();
         std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _guard = TestCleanup(vec![state.clone()]);
 
         let tmp_xdg = PathBuf::from(format!(
             "/tmp/xdg-test-imsg-fallback-{nanos}-{}",
@@ -756,12 +740,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_xdg);
 
         let writable = root.join(format!("xdg-world-writable-{nanos}-{}", std::process::id()));
+        let _writable_guard = TestCleanup(vec![writable.clone()]);
         std::fs::create_dir_all(&writable).unwrap();
         std::fs::set_permissions(&writable, std::fs::Permissions::from_mode(0o777)).unwrap();
         let chosen = runtime_dir_from_xdg(&state, &writable).unwrap();
         assert_eq!(chosen, state.join("run"));
 
         let safe = root.join(format!("xdg-safe-{nanos}-{}", std::process::id()));
+        let _safe_guard = TestCleanup(vec![safe.clone()]);
         std::fs::create_dir_all(&safe).unwrap();
         std::fs::set_permissions(&safe, std::fs::Permissions::from_mode(0o700)).unwrap();
         let chosen = runtime_dir_from_xdg(&state, &safe).unwrap();
@@ -785,6 +771,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_xdg_again);
 
         let ww_parent = root.join(format!("xdg-ww-parent-{nanos}-{}", std::process::id()));
+        let _ww_guard = TestCleanup(vec![ww_parent.clone()]);
         std::fs::create_dir_all(&ww_parent).unwrap();
         std::fs::set_permissions(&ww_parent, std::fs::Permissions::from_mode(0o777)).unwrap();
         let ww_state = ww_parent.join("state");
@@ -801,6 +788,10 @@ mod tests {
         let _ = std::fs::set_permissions(&ww_parent, std::fs::Permissions::from_mode(0o700));
         let _ = std::fs::remove_dir_all(&ww_parent);
         let _ = std::fs::remove_dir_all(&tmp_xdg_ww);
+        let _ = std::fs::set_permissions(&writable, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::remove_dir_all(&writable);
+        let _ = std::fs::remove_dir_all(&safe);
+        let _ = std::fs::remove_dir_all(&state);
     }
 
     #[test]
@@ -847,6 +838,7 @@ mod tests {
             std::fs::create_dir_all(&link_root).unwrap();
             std::fs::set_permissions(&link_root, std::fs::Permissions::from_mode(0o700)).unwrap();
             let link = link_root.join(format!("tmp-link-{nanos}-{}", std::process::id()));
+            let _guard = TestCleanup(vec![link.clone(), dir.clone()]);
             let _ = std::fs::remove_file(&link);
             std::os::unix::fs::symlink(&dir, &link).unwrap();
             assert!(
@@ -893,6 +885,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         let grand = root.join(format!("ww-grand-{nanos}-{}", std::process::id()));
+        let _guard = TestCleanup(vec![grand.clone()]);
         let parent = grand.join("parent");
         let dir = parent.join("state");
         std::fs::create_dir_all(&dir).unwrap();
@@ -945,6 +938,108 @@ mod tests {
         assert!(printed.contains("send_message"), "{printed:?}");
         assert!(printed.contains("abcd"), "{printed:?}");
         assert!(printed.contains("payload"), "{printed:?}");
+        assert!(
+            printed.contains("\"text\":"),
+            "payload must be JSON-encoded: {printed:?}"
+        );
+        let quoted = serde_json::json!({
+            "preview": {
+                "payload": {"text": "say \"hi\" \\ path"}
+            }
+        });
+        let quoted_printed = format_grant_preview(&quoted);
+        let encoded = serde_json::to_string(&quoted["preview"]["payload"]).unwrap();
+        assert!(
+            quoted_printed.contains(&encoded),
+            "payload must use serde_json string encoding: {quoted_printed:?} encoded={encoded}"
+        );
+        assert!(
+            quoted_printed.contains("\\\""),
+            "quotes in payload must be JSON-escaped: {quoted_printed:?}"
+        );
+    }
+
+    #[test]
+    fn path_is_under_tmp_fails_closed_when_canonicalize_errors() {
+        use std::os::unix::fs::symlink;
+        let root = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".into()))
+            .join(".cache")
+            .join("imsgd-tests");
+        std::fs::create_dir_all(&root).unwrap();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let link = root.join(format!("tmp-canon-loop-{nanos}-{}", std::process::id()));
+        let other = root.join(format!("tmp-canon-loop-b-{nanos}-{}", std::process::id()));
+        let _guard = TestCleanup(vec![link.clone(), other.clone()]);
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_file(&other);
+        symlink(&other, &link).unwrap();
+        symlink(&link, &other).unwrap();
+        assert!(
+            path_is_under_tmp(&link),
+            "canonicalize failure must be treated as under tmp"
+        );
+    }
+
+    #[test]
+    fn symlink_loop_is_refused_fail_closed() {
+        use std::os::unix::fs::symlink;
+        let root = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".into()))
+            .join(".cache")
+            .join("imsgd-tests");
+        std::fs::create_dir_all(&root).unwrap();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let a = root.join(format!("loop-a-{nanos}-{}", std::process::id()));
+        let b = root.join(format!("loop-b-{nanos}-{}", std::process::id()));
+        let _guard = TestCleanup(vec![a.clone(), b.clone()]);
+        let _ = std::fs::remove_file(&a);
+        let _ = std::fs::remove_file(&b);
+        symlink(&b, &a).unwrap();
+        symlink(&a, &b).unwrap();
+        let grant_err = refuse_grant_dir(&a).unwrap_err();
+        assert_eq!(grant_err.body.code, "IMSG_INVALID_ARGUMENT");
+        assert_eq!(
+            grant_err.body.message, "grant directory must not be under /tmp",
+            "symlink loop must fail closed: {}",
+            grant_err.body.message
+        );
+        let ancestor_err = refuse_ancestors(&a).unwrap_err();
+        assert_eq!(ancestor_err.body.code, "IMSG_INVALID_ARGUMENT");
+        assert!(
+            ancestor_err.body.message.contains("canonicalize"),
+            "{}",
+            ancestor_err.body.message
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_tmp_canonicalizes_to_private_tmp_and_is_refused() {
+        let canon = Path::new("/tmp").canonicalize().expect("canonicalize /tmp");
+        assert!(
+            canon == Path::new("/private/tmp") || canon.starts_with("/private/tmp"),
+            "{}",
+            canon.display()
+        );
+        assert!(path_is_under_tmp(Path::new("/tmp")));
+        assert!(path_is_under_tmp(&canon));
+    }
+
+    struct TestCleanup(Vec<PathBuf>);
+
+    impl Drop for TestCleanup {
+        fn drop(&mut self) {
+            for path in &self.0 {
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+                let _ = std::fs::remove_file(path);
+                let _ = std::fs::remove_dir_all(path);
+            }
+        }
     }
 
     #[test]
@@ -1019,6 +1114,8 @@ mod tests {
             .unwrap()
             .as_nanos();
         let parent = root.join(format!("anc-deny-{nanos}-{}", std::process::id()));
+        let dangling = root.join(format!("anc-dangle-{nanos}-{}", std::process::id()));
+        let _guard = TestCleanup(vec![parent.clone(), dangling.clone()]);
         let child = parent.join("state");
         std::fs::create_dir_all(&child).unwrap();
         std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1029,7 +1126,6 @@ mod tests {
         let denied = denied.unwrap_err();
         assert_eq!(denied.body.code, "IMSG_INVALID_ARGUMENT");
 
-        let dangling = root.join(format!("anc-dangle-{nanos}-{}", std::process::id()));
         let _ = std::fs::remove_file(&dangling);
         symlink(root.join("missing-ancestor-target"), &dangling).unwrap();
         let canon_err = refuse_ancestors(&dangling).unwrap_err();
