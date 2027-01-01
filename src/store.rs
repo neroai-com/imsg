@@ -1040,7 +1040,8 @@ pub fn write_operator_approval(dir: &Path, action: ApprovalAction, serial: &str)
 }
 
 /// Inner approval writer. `is_terminal` is injected so tests can cover both branches.
-pub fn write_operator_approval_with_terminal(
+/// Private to this crate: linking crates cannot supply `|| true`.
+fn write_operator_approval_with_terminal(
     dir: &Path,
     action: ApprovalAction,
     serial: &str,

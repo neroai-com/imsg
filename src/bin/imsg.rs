@@ -1774,7 +1774,15 @@ fn record_register_success(dir: &Path) -> Result<()> {
 
 fn cmd_approve(dir: &Path, action_name: &str) -> Result<()> {
     use std::io::IsTerminal;
-    require_approval_terminal(std::io::stdin().is_terminal())?;
+    cmd_approve_with_terminal(dir, action_name, || std::io::stdin().is_terminal())
+}
+
+fn cmd_approve_with_terminal(
+    dir: &Path,
+    action_name: &str,
+    is_terminal: impl Fn() -> bool,
+) -> Result<()> {
+    require_approval_terminal(is_terminal())?;
     let action = ApprovalAction::parse(action_name)?;
     write_operator_approval(dir, action, &hardware_serial(dir))?;
     println!(
@@ -5167,7 +5175,6 @@ fn flag_value(args: &[String], name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use imsg::store::write_operator_approval_with_terminal;
 
     #[test]
     fn normalize_handle_adds_expected_prefixes() {
@@ -6045,30 +6052,13 @@ mod tests {
     #[test]
     fn approval_file_write_requires_a_terminal() {
         let dir = temp_cli_dir("imsg-approval-write-tty");
-        let err = write_operator_approval_with_terminal(
-            &dir,
-            ApprovalAction::RegisterForce,
-            "default",
-            || false,
-        )
-        .unwrap_err()
-        .to_string();
+        let err = cmd_approve_with_terminal(&dir, "relogin", || false)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("imsg approve"), "{err}");
         assert!(
-            !dir.join("approval-register-force.json").exists(),
-            "non-terminal stdin must not mint an approval file"
-        );
-
-        write_operator_approval_with_terminal(
-            &dir,
-            ApprovalAction::RegisterForce,
-            "default",
-            || true,
-        )
-        .expect("terminal stdin must be allowed to mint an approval");
-        assert!(
-            dir.join("approval-register-force.json").exists(),
-            "terminal branch must write the approval file"
+            !dir.join("approval-relogin.json").exists(),
+            "non-terminal stdin must not let imsg approve mint an approval file"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
