@@ -3459,9 +3459,8 @@ mod tests {
         let payload = build_ft_rsa_signing_payload(&sig.nonce, "id-get-handles", "", b"body", &push.token);
         assert!(key.verify_pkcs1_sha1(&payload, &sig.signature[2..]));
 
-        let mut suffix = [0u8; 6];
-        rand::rngs::OsRng.fill_bytes(&mut suffix);
-        let path = std::env::temp_dir().join(format!("imsg-push-id-{}.json", hex::encode(suffix)));
+        let dir = crate::test_scratch_dir("imsg-push-id");
+        let path = dir.join("push_identity.json");
         push.save_json(&path).unwrap();
         #[cfg(unix)]
         {
@@ -3473,7 +3472,7 @@ mod tests {
         assert_eq!(loaded.cert_der, push.cert_der);
         assert_eq!(loaded.token, push.token);
         assert_eq!(loaded.key, push.key);
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

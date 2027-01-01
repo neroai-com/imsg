@@ -5192,10 +5192,7 @@ mod tests {
 
     #[test]
     fn cli_config_round_trip() {
-        let mut suffix = [0u8; 6];
-        rand::rngs::OsRng.fill_bytes(&mut suffix);
-        let tmp = std::env::temp_dir().join(format!("imsg-cfg-test-{}", hex::encode(suffix)));
-        std::fs::create_dir_all(&tmp).unwrap();
+        let tmp = test_scratch_dir("imsg-cfg-test");
         let cfg = CliConfig {
             apple_id_email: Some("alice@example.com".into()),
             default_handle: Some("mailto:alice@example.com".into()),
@@ -5248,9 +5245,7 @@ mod tests {
 
     #[test]
     fn downloaded_attachments_stay_inside_target_dir() {
-        let mut suffix = [0u8; 6];
-        rand::rngs::OsRng.fill_bytes(&mut suffix);
-        let root = std::env::temp_dir().join(format!("imsg-att-trav-{}", hex::encode(suffix)));
+        let root = test_scratch_dir("imsg-att-trav");
         let att_dir = root.join("nested").join("inbox");
         std::fs::create_dir_all(&att_dir).unwrap();
         let abs_escape = root.join("abs_escaped").to_string_lossy().into_owned();
@@ -5300,12 +5295,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    fn temp_cli_dir(prefix: &str) -> PathBuf {
-        let mut suffix = [0u8; 6];
-        rand::rngs::OsRng.fill_bytes(&mut suffix);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}", hex::encode(suffix)));
-        std::fs::create_dir_all(&dir).unwrap();
+    fn test_scratch_dir(prefix: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let root = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".into()))
+            .join(".cache")
+            .join("imsgd-tests");
+        if let Some(parent) = root.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        match std::fs::create_dir(&root) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => panic!("create shared test root {}: {err}", root.display()),
+        }
+        let dir = root.join(format!("{prefix}-{}-{nanos}-{seq}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
         dir
+    }
+
+    fn temp_cli_dir(prefix: &str) -> PathBuf {
+        test_scratch_dir(prefix)
     }
 
     fn write_valid_client_session(dir: &Path) {

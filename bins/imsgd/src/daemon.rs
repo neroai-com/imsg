@@ -1968,12 +1968,43 @@ mod tests {
 
     #[test]
     fn grant_dir_under_tmp_is_refused() {
-        let dir = std::env::temp_dir().join(format!("imsgd-tmp-grant-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let err = refuse_grant_dir(&dir).unwrap_err();
-        assert!(err.body.message.contains("/tmp"));
-        let _ = std::fs::remove_dir_all(&dir);
+        let roots = {
+            #[cfg(target_os = "macos")]
+            {
+                vec!["/tmp", "/private/tmp"]
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                vec!["/tmp"]
+            }
+        };
+        for root in roots {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = PathBuf::from(root).join(format!(
+                "imsgd-tmp-grant-{}-{}",
+                std::process::id(),
+                nanos
+            ));
+            struct RemoveOnDrop(PathBuf);
+            impl Drop for RemoveOnDrop {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_dir_all(&self.0);
+                }
+            }
+            let _guard = RemoveOnDrop(dir.clone());
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let err = refuse_grant_dir(&dir).unwrap_err();
+            assert!(
+                err.body.message.contains("/tmp"),
+                "{}: {}",
+                dir.display(),
+                err.body.message
+            );
+        }
     }
 
     #[test]

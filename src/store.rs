@@ -1303,8 +1303,7 @@ mod tests {
 
     #[test]
     fn store_persists_events_deduplicates_and_sets_0700_0600() {
-        let dir = std::env::temp_dir().join(format!("imsg-localstore-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::test_scratch_dir("imsg-localstore-test");
         let mut store = LocalStore::open(&dir).unwrap();
 
         let msg = IMMessage::new_text(
@@ -1436,9 +1435,7 @@ mod tests {
     }
 
     fn temp_state_dir(prefix: &str) -> PathBuf {
-        let mut suffix = [0u8; 6];
-        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut suffix);
-        std::env::temp_dir().join(format!("{prefix}-{}", hex::encode(suffix)))
+        crate::test_scratch_dir(prefix)
     }
 
     #[test]

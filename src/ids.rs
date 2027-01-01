@@ -2972,9 +2972,8 @@ mod tests {
             reg_key,
             auth_cert_der: vec![0x30, 0x82, 0x00, 0x10, 0xAA, 0xBB, 0xCC, 0xDD],
         };
-        let mut suffix = [0u8; 6];
-        rand::rngs::OsRng.fill_bytes(&mut suffix);
-        let path = std::env::temp_dir().join(format!("imsg-ids-auth-{}.json", hex::encode(suffix)));
+        let dir = crate::test_scratch_dir("imsg-ids-auth");
+        let path = dir.join("ids_auth.json");
         mat.save_json(&path).unwrap();
         #[cfg(unix)]
         {
@@ -2985,6 +2984,6 @@ mod tests {
         let loaded = IdsAuthMaterial::load_json(&path).unwrap().unwrap();
         assert_eq!(loaded.auth_cert_der, mat.auth_cert_der);
         assert_eq!(loaded.reg_key.pkcs1_der(), mat.reg_key.pkcs1_der());
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
