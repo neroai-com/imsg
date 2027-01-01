@@ -75,6 +75,9 @@ impl Daemon {
         if config.state_dir.exists() {
             refuse_grant_dir(&config.state_dir)?;
         }
+        // refuse_state_dir_for_runtime already canonicalized the nearest
+        // existing ancestor for a missing state dir, so create cannot land
+        // under the OS-purged temp area.
         ensure_dir_0700(&config.state_dir)?;
         refuse_grant_dir(&config.state_dir)?;
         crate::paths::refuse_state_dir_for_runtime(&config.state_dir)?;
@@ -2000,7 +2003,7 @@ mod tests {
         assert!(!err.body.retryable);
         assert_eq!(
             err.body.message,
-            "state directory must not be in the OS-purged temp area ($TMPDIR, /var/folders)"
+            "grant directory must not be in the OS-purged temp area ($TMPDIR, /var/folders)"
         );
         let state_err = crate::paths::refuse_state_dir_for_runtime(&dir).unwrap_err();
         assert_eq!(

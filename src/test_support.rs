@@ -6,10 +6,22 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_SCRATCH: AtomicU64 = AtomicU64::new(0);
 
-/// HOME for tests. Panics when unset so a missing environment cannot silently
-/// fall back to another user's directory.
+/// HOME for tests. Panics when unset, empty, or relative so a missing or
+/// unsafe environment cannot silently fall back to another directory.
 pub fn test_home() -> PathBuf {
-    PathBuf::from(std::env::var("HOME").expect("HOME must be set for tests"))
+    test_home_from(std::env::var("HOME").ok().as_deref())
+}
+
+/// Parameterised HOME check. Does not read or write the process environment.
+pub fn test_home_from(home: Option<&str>) -> PathBuf {
+    let home = home
+        .filter(|value| !value.is_empty())
+        .expect("HOME must be set for tests");
+    let path = PathBuf::from(home);
+    if !path.is_absolute() {
+        panic!("HOME must be an absolute path for tests");
+    }
+    path
 }
 
 /// Shared scratch root: `$HOME/.cache/imsgd-tests`.
@@ -26,12 +38,40 @@ pub fn ensure_shared_test_root(root: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        match std::fs::DirBuilder::new().mode(0o700).create(root) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(err) => panic!("create shared test root {}: {err}", root.display()),
+        match std::fs::symlink_metadata(root) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                panic!(
+                    "shared test root {} is a symlink; refusing to chmod its target",
+                    root.display()
+                );
+            }
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => panic!("shared test root {} is not a directory", root.display()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::DirBuilder::new().mode(0o700).create(root) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                        let meta = std::fs::symlink_metadata(root).unwrap();
+                        if meta.file_type().is_symlink() {
+                            panic!(
+                                "shared test root {} is a symlink; refusing to chmod its target",
+                                root.display()
+                            );
+                        }
+                    }
+                    Err(err) => panic!("create shared test root {}: {err}", root.display()),
+                }
+            }
+            Err(err) => panic!("stat shared test root {}: {err}", root.display()),
         }
         use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::symlink_metadata(root).unwrap();
+        if meta.file_type().is_symlink() {
+            panic!(
+                "shared test root {} is a symlink; refusing to chmod its target",
+                root.display()
+            );
+        }
         std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
     #[cfg(not(unix))]
@@ -118,8 +158,51 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&root).unwrap().permissions().mode() & 0o777;
+            let mode = std::fs::symlink_metadata(&root)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
             assert_eq!(mode, 0o700, "shared test root mode {mode:o}");
         }
+    }
+
+    #[test]
+    fn test_home_from_rejects_unset_empty_and_relative() {
+        let unset = std::panic::catch_unwind(|| test_home_from(None));
+        assert!(unset.is_err(), "unset HOME must panic");
+        let empty = std::panic::catch_unwind(|| test_home_from(Some("")));
+        assert!(empty.is_err(), "empty HOME must panic");
+        let relative = std::panic::catch_unwind(|| test_home_from(Some("relative-home")));
+        assert!(relative.is_err(), "relative HOME must panic");
+        let absolute = test_home_from(Some("/tmp/imsg-test-home"));
+        assert_eq!(absolute, PathBuf::from("/tmp/imsg-test-home"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_test_root_symlink_is_refused_without_chmodding_target() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let parent = test_scratch_dir("shared-root-symlink");
+        let target = parent.join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = parent.join("imsgd-tests");
+        symlink(&target, &link).unwrap();
+        let refused = std::panic::catch_unwind(|| ensure_shared_test_root(&link));
+        assert!(
+            refused.is_err(),
+            "symlinked shared test root must be refused"
+        );
+        let mode = std::fs::symlink_metadata(&target)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o755, "symlink target mode must stay {mode:o}");
+        let link_meta = std::fs::symlink_metadata(&link).unwrap();
+        assert!(link_meta.file_type().is_symlink());
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_dir_all(&parent);
     }
 }

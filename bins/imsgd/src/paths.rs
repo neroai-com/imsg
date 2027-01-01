@@ -85,7 +85,7 @@ pub fn refuse_state_dir_for_runtime(state_dir: &Path) -> Result<()> {
             false,
         ));
     }
-    refuse_os_purged_temp(state_dir)?;
+    refuse_os_purged_temp(state_dir, OS_PURGED_TEMP_STATE_MESSAGE)?;
     if state_dir.exists() {
         refuse_grant_dir(state_dir)?;
     }
@@ -376,7 +376,7 @@ pub(crate) fn refuse_unsafe_runtime_dir(dir: &Path) -> Result<()> {
             false,
         ));
     }
-    refuse_os_purged_temp(dir)?;
+    refuse_os_purged_temp(dir, OS_PURGED_TEMP_RUNTIME_MESSAGE)?;
     if dir.exists() {
         use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(dir)
@@ -416,7 +416,7 @@ pub fn refuse_grant_dir(dir: &Path) -> Result<()> {
     let meta = match std::fs::symlink_metadata(dir) {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            refuse_os_purged_temp(dir)?;
+            refuse_os_purged_temp(dir, OS_PURGED_TEMP_GRANT_MESSAGE)?;
             return Err(DaemonError::new(
                 "IMSG_INVALID_ARGUMENT",
                 format!("stat grant directory {}: {err}", dir.display()),
@@ -432,7 +432,7 @@ pub fn refuse_grant_dir(dir: &Path) -> Result<()> {
         }
     };
     if meta.file_type().is_symlink() || !meta.is_dir() {
-        refuse_os_purged_temp(dir)?;
+        refuse_os_purged_temp(dir, OS_PURGED_TEMP_GRANT_MESSAGE)?;
         return Err(DaemonError::new(
             "IMSG_INVALID_ARGUMENT",
             "grant directory must be a real directory",
@@ -458,7 +458,7 @@ pub fn refuse_grant_dir(dir: &Path) -> Result<()> {
             false,
         ));
     }
-    refuse_os_purged_temp(dir)?;
+    refuse_os_purged_temp(dir, OS_PURGED_TEMP_GRANT_MESSAGE)?;
     refuse_ancestors(dir)?;
     Ok(())
 }
@@ -498,8 +498,12 @@ fn path_is_under_tmp_root(path: &Path) -> bool {
         .any(|root| path == Path::new(root) || path.starts_with(format!("{root}/")))
 }
 
-const OS_PURGED_TEMP_MESSAGE: &str =
+const OS_PURGED_TEMP_STATE_MESSAGE: &str =
     "state directory must not be in the OS-purged temp area ($TMPDIR, /var/folders)";
+const OS_PURGED_TEMP_RUNTIME_MESSAGE: &str =
+    "runtime directory must not be in the OS-purged temp area ($TMPDIR, /var/folders)";
+const OS_PURGED_TEMP_GRANT_MESSAGE: &str =
+    "grant directory must not be in the OS-purged temp area ($TMPDIR, /var/folders)";
 
 #[cfg(test)]
 thread_local! {
@@ -517,30 +521,77 @@ fn current_temp_root() -> PathBuf {
     std::env::temp_dir()
 }
 
-fn refuse_os_purged_temp(dir: &Path) -> Result<()> {
+fn refuse_os_purged_temp(dir: &Path, message: &str) -> Result<()> {
     if path_is_os_purged_temp(dir) {
-        return Err(DaemonError::new(
-            "IMSG_INVALID_ARGUMENT",
-            OS_PURGED_TEMP_MESSAGE,
-            false,
-        ));
+        return Err(DaemonError::new("IMSG_INVALID_ARGUMENT", message, false));
     }
     Ok(())
+}
+
+/// Nearest ancestor that exists, without following the final component.
+fn nearest_existing_ancestor(path: &Path) -> Option<PathBuf> {
+    let mut cur = path.to_path_buf();
+    loop {
+        match std::fs::symlink_metadata(&cur) {
+            Ok(_) => return Some(cur),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if !cur.pop() {
+                    return None;
+                }
+            }
+            Err(_) => return Some(cur),
+        }
+    }
+}
+
+fn ancestor_is_os_purged_temp(path: &Path, temp_root: &Path) -> bool {
+    let Some(ancestor) = nearest_existing_ancestor(path) else {
+        return false;
+    };
+    if path_matches_os_purged_roots(&ancestor, temp_root) {
+        return true;
+    }
+    if let Some(target) = symlink_target_path(&ancestor) {
+        if path_matches_os_purged_roots(&target, temp_root) {
+            return true;
+        }
+        match target.canonicalize() {
+            Ok(canon) if path_matches_os_purged_roots(&canon, temp_root) => return true,
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => return true,
+            _ => {}
+        }
+    }
+    match ancestor.canonicalize() {
+        Ok(canon) => path_matches_os_purged_roots(&canon, temp_root),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
 }
 
 fn path_is_under_root(path: &Path, root: &Path) -> bool {
     path == root || path.starts_with(root)
 }
 
+fn temp_root_is_usable_e12_root(temp_root: &Path) -> bool {
+    !temp_root.as_os_str().is_empty() && temp_root.is_absolute() && temp_root != Path::new("/")
+}
+
 fn os_purged_temp_roots(temp_root: &Path) -> Vec<PathBuf> {
-    let mut roots = vec![temp_root.to_path_buf()];
-    if let Ok(canon) = temp_root.canonicalize() {
-        if canon.as_path() != temp_root {
-            roots.push(canon);
+    let mut roots = Vec::new();
+    // Empty, relative, or `/` temp roots are skipped, including their
+    // canonical form. `/var/folders` stays unconditional.
+    if temp_root_is_usable_e12_root(temp_root) {
+        roots.push(temp_root.to_path_buf());
+        if let Ok(canon) = temp_root.canonicalize() {
+            if temp_root_is_usable_e12_root(&canon) && canon.as_path() != temp_root {
+                roots.push(canon);
+            }
         }
     }
-    // Literal macOS purge roots are checked on every OS so Linux tests can
-    // cover `/var/folders` and `/private/var/folders` without a Darwin host.
+    // OS purging of `$TMPDIR` or `/var/folders` forces a new login and
+    // registration, which burns Anisette machine IDs and IDS registration
+    // slots. Literal macOS purge roots are checked on every OS so Linux
+    // tests can cover `/var/folders` and `/private/var/folders`.
     roots.push(PathBuf::from("/var/folders"));
     roots.push(PathBuf::from("/private/var/folders"));
     roots
@@ -566,7 +617,10 @@ fn symlink_target_path(path: &Path) -> Option<PathBuf> {
 }
 
 /// True when `path` is in the OS-purged temp area. Separate from
-/// `path_is_under_tmp`. Canonicalize errors other than `NotFound` refuse.
+/// `path_is_under_tmp`. OS purging forces a new login and registration,
+/// which burns Anisette and IDS registrations. Canonicalize errors other
+/// than `NotFound` refuse. A missing path is judged by its nearest
+/// existing ancestor after canonicalization.
 fn path_is_os_purged_temp(path: &Path) -> bool {
     path_is_os_purged_temp_with_root(path, &current_temp_root())
 }
@@ -587,9 +641,16 @@ fn path_is_os_purged_temp_with_root(path: &Path, temp_root: &Path) -> bool {
     }
     match path.canonicalize() {
         Ok(canon) => path_matches_os_purged_roots(&canon, temp_root),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            ancestor_is_os_purged_temp(path, temp_root)
+        }
         Err(_) => true,
     }
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_temp_root(root: Option<PathBuf>) {
+    TEST_TEMP_ROOT.with(|slot| *slot.borrow_mut() = root);
 }
 
 pub fn socket_path(runtime_dir: &Path) -> PathBuf {
@@ -1170,37 +1231,55 @@ mod tests {
             let grant = refuse_grant_dir(link).unwrap_err();
             assert_eq!(grant.body.code, "IMSG_INVALID_ARGUMENT");
             assert!(!grant.body.retryable, "{}", link.display());
-            assert!(
-                grant.body.message.contains("/tmp")
-                    || grant.body.message.contains("real directory")
-                    || grant.body.message.contains(target)
-                    || grant.body.message.contains(&link.display().to_string()),
-                "{} -> {target}: {}",
-                link.display(),
-                grant.body.message
-            );
             let state = refuse_state_dir_for_runtime(link).unwrap_err();
             assert_eq!(state.body.code, "IMSG_INVALID_ARGUMENT");
             assert!(!state.body.retryable, "{}", link.display());
-            assert!(
-                state.body.message.contains("/tmp")
-                    || state.body.message.contains(target)
-                    || state.body.message.contains(&link.display().to_string()),
-                "{} -> {target}: {}",
-                link.display(),
-                state.body.message
-            );
             let runtime = refuse_unsafe_runtime_dir(link).unwrap_err();
             assert_eq!(runtime.body.code, "IMSG_INVALID_ARGUMENT");
             assert!(!runtime.body.retryable, "{}", link.display());
-            assert!(
-                runtime.body.message.contains("/tmp")
-                    || runtime.body.message.contains(target)
-                    || runtime.body.message.contains(&link.display().to_string()),
-                "{} -> {target}: {}",
-                link.display(),
-                runtime.body.message
-            );
+            if std::fs::symlink_metadata(target).is_ok() {
+                assert_eq!(
+                    grant.body.message,
+                    "grant directory must not be under /tmp",
+                    "{} -> {target}",
+                    link.display()
+                );
+                assert_eq!(
+                    state.body.message,
+                    "state directory must not be under /tmp",
+                    "{} -> {target}",
+                    link.display()
+                );
+                assert_eq!(
+                    runtime.body.message,
+                    "runtime directory must not be under /tmp",
+                    "{} -> {target}",
+                    link.display()
+                );
+            } else {
+                assert_eq!(
+                    grant.body.message,
+                    "grant directory must be a real directory",
+                    "{} -> {target}",
+                    link.display()
+                );
+                let canon_msg = format!(
+                    "canonicalize {}: No such file or directory (os error 2)",
+                    link.display()
+                );
+                assert_eq!(
+                    state.body.message,
+                    canon_msg,
+                    "{} -> {target}",
+                    link.display()
+                );
+                assert_eq!(
+                    runtime.body.message,
+                    canon_msg,
+                    "{} -> {target}",
+                    link.display()
+                );
+            }
             assert_symlink_refusal_created_nothing(link, Path::new(target), &before);
         }
     }
@@ -1408,22 +1487,17 @@ mod tests {
         );
     }
 
-    fn assert_os_purged_refusal(err: &crate::error::DaemonError, path: &Path) {
+    fn assert_os_purged_refusal(err: &crate::error::DaemonError, path: &Path, message: &str) {
         assert_eq!(err.body.code, "IMSG_INVALID_ARGUMENT", "{}", path.display());
         assert!(!err.body.retryable, "{}", path.display());
-        assert_eq!(
-            err.body.message,
-            OS_PURGED_TEMP_MESSAGE,
-            "{}",
-            path.display()
-        );
+        assert_eq!(err.body.message, message, "{}", path.display());
     }
 
     fn assert_os_purged_production_checks(path: &Path) {
         let state = refuse_state_dir_for_runtime(path).unwrap_err();
-        assert_os_purged_refusal(&state, path);
+        assert_os_purged_refusal(&state, path, OS_PURGED_TEMP_STATE_MESSAGE);
         let runtime = refuse_unsafe_runtime_dir(path).unwrap_err();
-        assert_os_purged_refusal(&runtime, path);
+        assert_os_purged_refusal(&runtime, path, OS_PURGED_TEMP_RUNTIME_MESSAGE);
         let grant = refuse_grant_dir(path).unwrap_err();
         assert_eq!(
             grant.body.code,
@@ -1437,7 +1511,7 @@ mod tests {
             .filter(|meta| meta.is_dir() && !meta.file_type().is_symlink())
             .is_some_and(|meta| meta.permissions().mode() & 0o777 == 0o700);
         if std::fs::symlink_metadata(path).is_err() || grant_ready {
-            assert_os_purged_refusal(&grant, path);
+            assert_os_purged_refusal(&grant, path, OS_PURGED_TEMP_GRANT_MESSAGE);
         }
     }
 
@@ -1544,6 +1618,96 @@ mod tests {
             "refusal must not remove the existing dir"
         );
         assert_eq!(std::env::var_os("TMPDIR"), before);
+    }
+
+    #[test]
+    fn missing_dir_under_injected_temp_root_is_refused_without_creating_it() {
+        use std::os::unix::fs::symlink;
+        let tmpdir_before = std::env::var_os("TMPDIR");
+        let root = shared_test_root();
+        ensure_shared_test_root(&root);
+        let injected = root.join(unique_scratch_name("injected-temp-missing"));
+        let link = root.join(unique_scratch_name("injected-temp-missing-link"));
+        let _guard = TestCleanup(vec![injected.clone(), link.clone()]);
+        std::fs::create_dir(&injected).unwrap();
+        std::fs::set_permissions(&injected, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let missing = injected.join("not-yet-created-state");
+        let runtime = root.join(unique_scratch_name("injected-temp-missing-run"));
+        let _runtime_guard = TestCleanup(vec![runtime.clone()]);
+        let _ = std::fs::remove_file(&link);
+        symlink(&injected, &link).unwrap();
+        let missing_via_link = link.join("not-yet-created-via-link");
+
+        set_test_temp_root(Some(injected.clone()));
+        struct ClearOverride;
+        impl Drop for ClearOverride {
+            fn drop(&mut self) {
+                set_test_temp_root(None);
+            }
+        }
+        let _clear = ClearOverride;
+
+        assert!(std::fs::symlink_metadata(&missing).is_err());
+        assert!(path_is_os_purged_temp(&missing));
+        let err = refuse_state_dir_for_runtime(&missing).unwrap_err();
+        assert_os_purged_refusal(&err, &missing, OS_PURGED_TEMP_STATE_MESSAGE);
+        assert!(
+            std::fs::symlink_metadata(&missing).is_err(),
+            "refusal must not create {}",
+            missing.display()
+        );
+
+        let start_err = match crate::daemon::Daemon::start(crate::daemon::DaemonConfig {
+            state_dir: missing.clone(),
+            runtime_dir: runtime.clone(),
+            mock: true,
+        }) {
+            Ok(_) => panic!("missing state dir under injected temp must be refused"),
+            Err(err) => err,
+        };
+        assert_os_purged_refusal(&start_err, &missing, OS_PURGED_TEMP_STATE_MESSAGE);
+        assert!(
+            std::fs::symlink_metadata(&missing).is_err(),
+            "daemon start must not create {}",
+            missing.display()
+        );
+
+        assert!(std::fs::symlink_metadata(&missing_via_link).is_err());
+        assert!(path_is_os_purged_temp(&missing_via_link));
+        let link_err = refuse_state_dir_for_runtime(&missing_via_link).unwrap_err();
+        assert_os_purged_refusal(&link_err, &missing_via_link, OS_PURGED_TEMP_STATE_MESSAGE);
+        assert!(
+            std::fs::symlink_metadata(&missing_via_link).is_err(),
+            "refusal must not create {}",
+            missing_via_link.display()
+        );
+        assert_eq!(std::env::var_os("TMPDIR"), tmpdir_before);
+    }
+
+    #[test]
+    fn degenerate_temp_roots_are_skipped_but_var_folders_stays() {
+        let home_state = shared_test_root().join("degenerate-home-state");
+        for raw in ["", "/", "relative-tmp"] {
+            let root = Path::new(raw);
+            assert!(
+                !path_is_os_purged_temp_with_root(&home_state, root),
+                "degenerate temp root {raw:?} must not refuse {}",
+                home_state.display()
+            );
+            assert!(
+                path_is_os_purged_temp_with_root(Path::new("/var/folders/zz/imsg"), root),
+                "degenerate temp root {raw:?} must still refuse /var/folders"
+            );
+            assert!(
+                path_is_os_purged_temp_with_root(Path::new("/private/var/folders/zz/imsg"), root),
+                "degenerate temp root {raw:?} must still refuse /private/var/folders"
+            );
+        }
+        let usable = shared_test_root().join("usable-temp-root");
+        assert!(path_is_os_purged_temp_with_root(
+            &usable.join("state"),
+            &usable
+        ));
     }
 
     #[cfg(target_os = "macos")]
