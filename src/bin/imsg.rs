@@ -1947,6 +1947,7 @@ fn cert_in_renewal_window(dir: &Path) -> bool {
     na <= now_unix_secs().saturating_add(7 * 86_400)
 }
 
+#[cfg(test)]
 fn cmd_renew_registration(
     dir: &Path,
     handle: &str,
@@ -1965,6 +1966,7 @@ fn cmd_renew_registration(
     Ok(())
 }
 
+#[cfg(test)]
 fn renew_registration_inner(
     dir: &Path,
     handle: &str,
@@ -1998,6 +2000,7 @@ fn renew_registration_inner(
             skip_verify: false,
             operator_force: false,
             renewal: true,
+            external_ledger: false,
         },
     )
 }
@@ -2007,6 +2010,209 @@ struct RegisterFlags {
     skip_verify: bool,
     operator_force: bool,
     renewal: bool,
+    /// When true, the listen auto-renew entry point already reserved the
+    /// ledger slot and will record success or failure itself.
+    external_ledger: bool,
+}
+
+/// Registration seam used by `listen --auto-renew`.
+///
+/// Production calls the real non-force renewal. Tests substitute a stub.
+/// Auto-renew must call [`Registrar::renew`] only; [`Registrar::register_force`]
+/// exists so a mistaken escalation is observable.
+trait Registrar {
+    fn renew(&mut self, req: &RenewRequest<'_>) -> Result<RenewalSignal>;
+    #[allow(dead_code)]
+    fn register_force(&mut self, req: &RenewRequest<'_>) -> Result<()>;
+}
+
+struct RenewRequest<'a> {
+    dir: &'a Path,
+    handle: &'a str,
+    baa_url: Option<&'a str>,
+    baa_token: Option<&'a str>,
+    baa_cmd: Option<&'a str>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RenewalSignal {
+    Done,
+    RefreshRequired,
+}
+
+struct ProductionRegistrar;
+
+impl Registrar for ProductionRegistrar {
+    fn renew(&mut self, req: &RenewRequest<'_>) -> Result<RenewalSignal> {
+        perform_ids_register(
+            req.dir,
+            req.handle,
+            req.baa_url,
+            req.baa_token,
+            req.baa_cmd,
+            RegisterFlags {
+                force: false,
+                skip_verify: false,
+                operator_force: false,
+                renewal: true,
+                external_ledger: true,
+            },
+        )?;
+        Ok(RenewalSignal::Done)
+    }
+
+    fn register_force(&mut self, req: &RenewRequest<'_>) -> Result<()> {
+        cmd_register(
+            req.dir,
+            req.handle,
+            req.baa_url,
+            req.baa_token,
+            req.baa_cmd,
+            true,
+            false,
+            true,
+        )
+    }
+}
+
+struct AutoRenewStep {
+    stopped: bool,
+    renewed: bool,
+    alert: Option<String>,
+}
+
+/// Auto-renew entry point used by `listen --auto-renew`.
+///
+/// Renewal runs only when the existing cert is inside the 7-day window or the
+/// server requested a refresh. The ledger slot is reserved before the
+/// registrar is called. Failure raises `renewal_due` and stops; this path
+/// never calls [`Registrar::register_force`].
+fn run_listen_auto_renew(
+    dir: &Path,
+    handle: &str,
+    opts: &ListenOptions,
+    store: &LocalStore,
+    registrar: &mut dyn Registrar,
+    refresh_required: bool,
+    stopped: &mut bool,
+) -> Result<AutoRenewStep> {
+    if !opts.auto_renew || *stopped {
+        return Ok(AutoRenewStep {
+            stopped: *stopped,
+            renewed: false,
+            alert: None,
+        });
+    }
+    let now_s = now_unix_secs();
+    let scheduled_due = store
+        .registration_schedule()
+        .map(|(_reg, renew)| now_s >= renew)
+        .unwrap_or(false);
+    if !refresh_required && !scheduled_due {
+        return Ok(AutoRenewStep {
+            stopped: false,
+            renewed: false,
+            alert: None,
+        });
+    }
+
+    let refuse = |dir: &Path, stopped: &mut bool, message: &str| -> Result<AutoRenewStep> {
+        record_renew_attempt(dir)?;
+        record_register_failure(dir)?;
+        *stopped = true;
+        Ok(AutoRenewStep {
+            stopped: true,
+            renewed: false,
+            alert: Some(format!(
+                "[ids] renewal_due: auto-renew stopped without escalating to --force: {message}"
+            )),
+        })
+    };
+
+    if !dir.join("ids_cert.der").exists() {
+        return refuse(
+            dir,
+            stopped,
+            "auto-renew refused: no existing ids_cert.der; renewal cannot perform a fresh registration",
+        );
+    }
+    if !refresh_required && !cert_in_renewal_window(dir) {
+        return refuse(
+            dir,
+            stopped,
+            "auto-renew refused: ids_cert.der is outside the 7-day renewal window and the server did not request a refresh",
+        );
+    }
+
+    if let Err(err) = guard_renew_attempt(dir) {
+        record_renew_attempt(dir)?;
+        record_register_failure(dir)?;
+        *stopped = true;
+        return Ok(AutoRenewStep {
+            stopped: true,
+            renewed: false,
+            alert: Some(format!(
+                "[ids] renewal_due: auto-renew stopped without escalating to --force: {err}"
+            )),
+        });
+    }
+    record_renew_attempt(dir)?;
+
+    let req = RenewRequest {
+        dir,
+        handle,
+        baa_url: opts.baa_url.as_deref(),
+        baa_token: opts.baa_token.as_deref(),
+        baa_cmd: opts.baa_cmd.as_deref(),
+    };
+    let mut signal = match registrar.renew(&req) {
+        Ok(signal) => signal,
+        Err(err) => {
+            record_register_failure(dir)?;
+            *stopped = true;
+            return Ok(AutoRenewStep {
+                stopped: true,
+                renewed: false,
+                alert: Some(format!(
+                    "[ids] renewal_due: auto-renew stopped without escalating to --force: {err}"
+                )),
+            });
+        }
+    };
+    if signal == RenewalSignal::RefreshRequired {
+        signal = match registrar.renew(&req) {
+            Ok(signal) => signal,
+            Err(err) => {
+                record_register_failure(dir)?;
+                *stopped = true;
+                return Ok(AutoRenewStep {
+                    stopped: true,
+                    renewed: false,
+                    alert: Some(format!(
+                        "[ids] renewal_due: auto-renew stopped without escalating to --force: {err}"
+                    )),
+                });
+            }
+        };
+        if signal == RenewalSignal::RefreshRequired {
+            record_register_failure(dir)?;
+            *stopped = true;
+            return Ok(AutoRenewStep {
+                stopped: true,
+                renewed: false,
+                alert: Some(
+                    "[ids] renewal_due: auto-renew stopped without escalating to --force: registrar still requires refresh"
+                        .into(),
+                ),
+            });
+        }
+    }
+    record_register_success(dir)?;
+    Ok(AutoRenewStep {
+        stopped: false,
+        renewed: true,
+        alert: None,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2031,6 +2237,7 @@ fn cmd_register(
             skip_verify,
             operator_force,
             renewal: false,
+            external_ledger: false,
         },
     )
 }
@@ -2048,6 +2255,7 @@ fn perform_ids_register(
         skip_verify,
         operator_force,
         renewal,
+        external_ledger,
     } = flags;
     let ids_cert_path = dir.join("ids_cert.der");
     let ngm_path = dir.join("ngm_identity.json");
@@ -2070,11 +2278,13 @@ fn perform_ids_register(
     if renewal {
         // Reserve the per-serial slot before any signer call. Renewal never
         // consumes a force or slot-cap approval and never escalates to --force.
-        if let Err(err) = guard_renew_attempt(dir) {
+        if !external_ledger {
+            if let Err(err) = guard_renew_attempt(dir) {
+                record_renew_attempt(dir)?;
+                return Err(err);
+            }
             record_renew_attempt(dir)?;
-            return Err(err);
         }
-        record_renew_attempt(dir)?;
     } else {
         guard_register_attempt(dir, operator_force)?;
     }
@@ -2242,7 +2452,9 @@ fn perform_ids_register(
 
     save_bytes_0600(&ids_cert_path, cert_der)?;
     save_bytes_0600(&dir.join("ids_key.der"), auth.reg_key.pkcs1_der())?;
-    record_register_success(dir)?;
+    if !external_ledger {
+        record_register_success(dir)?;
+    }
 
     let now_s = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3461,40 +3673,28 @@ fn cmd_listen(dir: &Path, opts: &ListenOptions) -> Result<()> {
         .duration_secs
         .map(|s| std::time::Instant::now() + Duration::from_secs(s));
     let mut auto_renew_stopped = false;
+    let mut registrar = ProductionRegistrar;
     loop {
         if opts.auto_renew && !auto_renew_stopped {
-            let now_s = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let due = store
-                .registration_schedule()
-                .map(|(_reg, renew)| now_s >= renew)
-                .unwrap_or(false);
-            if due {
-                eprintln!("[ids] scheduled cert renewal due; renewing via RemoteBaaSigner...");
-                match cmd_renew_registration(
-                    dir,
-                    &handle,
-                    opts.baa_url.as_deref(),
-                    opts.baa_token.as_deref(),
-                    opts.baa_cmd.as_deref(),
-                    false,
-                ) {
-                    Ok(()) => {
-                        if let Ok(reloaded) = LocalStore::open(dir) {
-                            store = reloaded;
-                        }
-                        if let Ok(cert) = std::fs::read(dir.join("ids_cert.der")) {
-                            bundle.ids_cert = cert;
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "[ids] renewal_due: auto-renew stopped without escalating to --force: {e}"
-                        );
-                        auto_renew_stopped = true;
-                    }
+            let step = run_listen_auto_renew(
+                dir,
+                &handle,
+                opts,
+                &store,
+                &mut registrar,
+                false,
+                &mut auto_renew_stopped,
+            )?;
+            if let Some(alert) = step.alert {
+                eprintln!("{alert}");
+            }
+            auto_renew_stopped = step.stopped;
+            if step.renewed {
+                if let Ok(reloaded) = LocalStore::open(dir) {
+                    store = reloaded;
+                }
+                if let Ok(cert) = std::fs::read(dir.join("ids_cert.der")) {
+                    bundle.ids_cert = cert;
                 }
             }
         }
@@ -3559,27 +3759,25 @@ fn cmd_listen(dir: &Path, opts: &ListenOptions) -> Result<()> {
                 }
                 if need_renew && opts.auto_renew && !auto_renew_stopped {
                     eprintln!("[ids] server requested registration refresh; renewing...");
-                    match cmd_renew_registration(
+                    let step = run_listen_auto_renew(
                         dir,
                         &handle,
-                        opts.baa_url.as_deref(),
-                        opts.baa_token.as_deref(),
-                        opts.baa_cmd.as_deref(),
+                        opts,
+                        &store,
+                        &mut registrar,
                         true,
-                    ) {
-                        Ok(()) => {
-                            if let Ok(reloaded) = LocalStore::open(dir) {
-                                store = reloaded;
-                            }
-                            if let Ok(cert) = std::fs::read(dir.join("ids_cert.der")) {
-                                bundle.ids_cert = cert;
-                            }
+                        &mut auto_renew_stopped,
+                    )?;
+                    if let Some(alert) = step.alert {
+                        eprintln!("{alert}");
+                    }
+                    auto_renew_stopped = step.stopped;
+                    if step.renewed {
+                        if let Ok(reloaded) = LocalStore::open(dir) {
+                            store = reloaded;
                         }
-                        Err(e) => {
-                            eprintln!(
-                                "[ids] renewal_due: auto-renew stopped without escalating to --force: {e}"
-                            );
-                            auto_renew_stopped = true;
+                        if let Ok(cert) = std::fs::read(dir.join("ids_cert.der")) {
+                            bundle.ids_cert = cert;
                         }
                     }
                 }
@@ -5400,18 +5598,18 @@ mod tests {
             .next()
             .unwrap();
         assert!(
-            !listen.contains("cmd_register("),
+            !listen.contains("cmd_register(") && !listen.contains("register_force"),
             "listen --auto-renew must use a dedicated renewal path, never cmd_register"
         );
         assert!(
-            listen.contains("cmd_auto_renew") || listen.contains("cmd_renew_registration"),
+            listen.contains("run_listen_auto_renew"),
             "listen --auto-renew must call the dedicated renewal function"
         );
         let renew = src
-            .split("fn cmd_renew_registration(")
+            .split("impl Registrar for ProductionRegistrar")
             .nth(1)
-            .expect("cmd_renew_registration must exist")
-            .split("fn cmd_register(")
+            .expect("ProductionRegistrar must exist")
+            .split("fn register_force(")
             .next()
             .unwrap();
         assert!(
@@ -5423,7 +5621,7 @@ mod tests {
             "auto-renew must never take the force or operator-force path"
         );
         assert!(
-            !renew.contains("cmd_register("),
+            !renew.contains("cmd_register(") && !renew.contains("register_force"),
             "auto-renew must never call cmd_register"
         );
         let dir = temp_cli_dir("imsg-renew-no-cert");
@@ -5440,6 +5638,281 @@ mod tests {
             !ledger.register.renew_attempts_by_serial.is_empty(),
             "refused renewal must be recorded"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[derive(Clone, Copy)]
+    enum StubRenewal {
+        Succeed,
+        Fail,
+        RefreshRequired,
+    }
+
+    struct StubRegistrar {
+        mode: StubRenewal,
+        renew_calls: usize,
+        force_calls: usize,
+        refresh_followups: usize,
+    }
+
+    impl Registrar for StubRegistrar {
+        fn renew(&mut self, _req: &RenewRequest<'_>) -> Result<RenewalSignal> {
+            self.renew_calls += 1;
+            match self.mode {
+                StubRenewal::Succeed => Ok(RenewalSignal::Done),
+                StubRenewal::Fail => Err(IMessageError::Ids("stub renewal failed".into())),
+                StubRenewal::RefreshRequired => {
+                    if self.refresh_followups == 0 {
+                        self.refresh_followups += 1;
+                        Ok(RenewalSignal::RefreshRequired)
+                    } else {
+                        Ok(RenewalSignal::Done)
+                    }
+                }
+            }
+        }
+
+        fn register_force(&mut self, _req: &RenewRequest<'_>) -> Result<()> {
+            self.force_calls += 1;
+            panic!("listen auto-renew must never enter register_force");
+        }
+    }
+
+    fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        if body.len() < 128 {
+            out.push(body.len() as u8);
+        } else {
+            out.push(0x81);
+            out.push(body.len() as u8);
+        }
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn utc_time(unix: u64) -> Vec<u8> {
+        // Minimal UTC conversion for synthetic test certificates.
+        let days = unix / 86_400;
+        let tod = unix % 86_400;
+        let hour = tod / 3600;
+        let min = (tod % 3600) / 60;
+        let sec = tod % 60;
+        let mut year = 1970u64;
+        let mut remaining = days;
+        loop {
+            let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+            let year_days = if leap { 366 } else { 365 };
+            if remaining < year_days {
+                break;
+            }
+            remaining -= year_days;
+            year += 1;
+        }
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        let month_days = [
+            31,
+            if leap { 29 } else { 28 },
+            31,
+            30,
+            31,
+            30,
+            31,
+            31,
+            30,
+            31,
+            30,
+            31,
+        ];
+        let mut month = 1u64;
+        for dim in month_days {
+            if remaining < dim {
+                break;
+            }
+            remaining -= dim;
+            month += 1;
+        }
+        let day = remaining + 1;
+        format!(
+            "{:02}{:02}{:02}{:02}{:02}{:02}Z",
+            year % 100,
+            month,
+            day,
+            hour,
+            min,
+            sec
+        )
+        .into_bytes()
+    }
+
+    fn synthetic_cert(not_after: u64) -> Vec<u8> {
+        let not_before = not_after.saturating_sub(90 * 86_400);
+        let mut validity_body = der_tlv(0x17, &utc_time(not_before));
+        validity_body.extend(der_tlv(0x17, &utc_time(not_after)));
+        let validity = der_tlv(0x30, &validity_body);
+        let mut tbs_body = der_tlv(0xa0, &der_tlv(0x02, &[0x02]));
+        tbs_body.extend(der_tlv(0x02, &[0x01]));
+        tbs_body.extend(der_tlv(0x30, &[]));
+        tbs_body.extend(der_tlv(0x30, &[]));
+        tbs_body.extend(validity);
+        der_tlv(0x30, &der_tlv(0x30, &tbs_body))
+    }
+
+    fn auto_renew_opts() -> ListenOptions {
+        ListenOptions {
+            poll_secs: 1,
+            duration_secs: Some(1),
+            auto_renew: true,
+            baa_url: None,
+            baa_token: None,
+            baa_cmd: None,
+            download_attachments_dir: None,
+        }
+    }
+
+    fn prepare_renew_dir(prefix: &str, cert: Option<&[u8]>, schedule_due: bool) -> PathBuf {
+        let dir = temp_cli_dir(prefix);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        AttemptLedger::default().save(&dir).unwrap();
+        if let Some(cert) = cert {
+            std::fs::write(dir.join("ids_cert.der"), cert).unwrap();
+        }
+        let mut store = LocalStore::open(&dir).unwrap();
+        let now = now_unix_secs();
+        let renew_at = if schedule_due {
+            now.saturating_sub(1)
+        } else {
+            now + 86_400
+        };
+        store.set_registration_schedule(now.saturating_sub(10), renew_at);
+        store.save().unwrap();
+        dir
+    }
+
+    fn drive_auto_renew(
+        dir: &Path,
+        stub: &mut StubRegistrar,
+        refresh_required: bool,
+    ) -> (AutoRenewStep, bool) {
+        let store = LocalStore::open(dir).unwrap();
+        let opts = auto_renew_opts();
+        let mut stopped = false;
+        let step = run_listen_auto_renew(
+            dir,
+            "mailto:a@example.com",
+            &opts,
+            &store,
+            stub,
+            refresh_required,
+            &mut stopped,
+        )
+        .unwrap();
+        assert_eq!(stub.force_calls, 0, "register_force must never be entered");
+        (step, stopped)
+    }
+
+    #[test]
+    fn listen_auto_renew_runtime_never_enters_force() {
+        let now = now_unix_secs();
+
+        // a. cert inside the 7-day window renews once and records the ledger slot.
+        let inside = synthetic_cert(now + 2 * 86_400);
+        let (_, na) = cert_validity_unix(&inside).expect("synthetic cert parses");
+        assert!(na <= now + 7 * 86_400, "fixture must be inside the window");
+        let dir = prepare_renew_dir("imsg-renew-inside", Some(&inside), true);
+        let mut stub = StubRegistrar {
+            mode: StubRenewal::Succeed,
+            renew_calls: 0,
+            force_calls: 0,
+            refresh_followups: 0,
+        };
+        let (step, stopped) = drive_auto_renew(&dir, &mut stub, false);
+        assert!(step.renewed && !stopped);
+        assert_eq!(stub.renew_calls, 1);
+        let ledger = AttemptLedger::load(&dir).unwrap();
+        assert_eq!(ledger.register.renew_attempts_by_serial["default"].len(), 1);
+        assert_eq!(ledger.register.attempts_by_serial["default"].len(), 1);
+        assert_eq!(ledger.register.consecutive_failures, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // b. cert outside the window does not call the signer.
+        let outside = synthetic_cert(now + 30 * 86_400);
+        let dir = prepare_renew_dir("imsg-renew-outside", Some(&outside), true);
+        let mut stub = StubRegistrar {
+            mode: StubRenewal::Succeed,
+            renew_calls: 0,
+            force_calls: 0,
+            refresh_followups: 0,
+        };
+        let (step, stopped) = drive_auto_renew(&dir, &mut stub, false);
+        assert!(!step.renewed && stopped);
+        assert_eq!(stub.renew_calls, 0);
+        assert!(step.alert.as_deref().unwrap_or("").contains("renewal_due"));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // c. RegistrationRefreshRequired uses the renew path only.
+        let dir = prepare_renew_dir("imsg-renew-refresh", Some(&outside), false);
+        let mut stub = StubRegistrar {
+            mode: StubRenewal::RefreshRequired,
+            renew_calls: 0,
+            force_calls: 0,
+            refresh_followups: 0,
+        };
+        let (step, stopped) = drive_auto_renew(&dir, &mut stub, true);
+        assert!(step.renewed && !stopped);
+        assert_eq!(stub.renew_calls, 2);
+        assert_eq!(stub.force_calls, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // d. renewal failure stops, records the ledger, and raises renewal_due.
+        let dir = prepare_renew_dir("imsg-renew-fail", Some(&inside), true);
+        let mut stub = StubRegistrar {
+            mode: StubRenewal::Fail,
+            renew_calls: 0,
+            force_calls: 0,
+            refresh_followups: 0,
+        };
+        let (step, stopped) = drive_auto_renew(&dir, &mut stub, false);
+        assert!(!step.renewed && stopped);
+        assert_eq!(stub.renew_calls, 1);
+        assert!(step.alert.as_deref().unwrap_or("").contains("renewal_due"));
+        let ledger = AttemptLedger::load(&dir).unwrap();
+        assert_eq!(ledger.register.consecutive_failures, 1);
+        let store = LocalStore::open(&dir).unwrap();
+        let mut stopped = true;
+        let blocked = run_listen_auto_renew(
+            &dir,
+            "mailto:a@example.com",
+            &auto_renew_opts(),
+            &store,
+            &mut stub,
+            false,
+            &mut stopped,
+        )
+        .unwrap();
+        assert!(!blocked.renewed);
+        assert_eq!(stub.renew_calls, 1, "stopped auto-renew must not retry");
+        assert_eq!(stub.force_calls, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // e. missing cert is refused, recorded, and alerted without force.
+        let dir = prepare_renew_dir("imsg-renew-missing", None, true);
+        let mut stub = StubRegistrar {
+            mode: StubRenewal::Succeed,
+            renew_calls: 0,
+            force_calls: 0,
+            refresh_followups: 0,
+        };
+        let (step, stopped) = drive_auto_renew(&dir, &mut stub, false);
+        assert!(!step.renewed && stopped);
+        assert_eq!(stub.renew_calls, 0);
+        assert!(step.alert.as_deref().unwrap_or("").contains("renewal_due"));
+        let ledger = AttemptLedger::load(&dir).unwrap();
+        assert!(!ledger.register.renew_attempts_by_serial["default"].is_empty());
+        assert_eq!(ledger.register.consecutive_failures, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
