@@ -24,7 +24,8 @@ serde_json = "1"
 sha2 = "0.10"
 hex = "0.4"
 url = "2"
-rustix = { version = "1.1.6", default-features = false, features = ["std", "net", "process"] }
+rustix = { version = "1.1.6", default-features = false, features = ["std", "net", "process", "stdio"] }
 
 [dev-dependencies]
 serde_json = "1"
+rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "pty"] }

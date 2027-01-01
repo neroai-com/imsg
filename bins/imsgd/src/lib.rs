@@ -12,6 +12,7 @@ pub mod handles;
 pub mod paths;
 pub mod peercred;
 pub mod redact;
+pub mod tty;
 
 pub use backend::RenewalRegistrar;
 pub use daemon::{rpc_call, write_send_grant_file, write_send_grant_file_unchecked, Daemon, DaemonConfig};

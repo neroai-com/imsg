@@ -225,6 +225,43 @@ fn password_tool_argument_is_rejected() {
     assert_eq!(resp["result"]["isError"], true);
 }
 
+fn open_pty_pair() -> (std::fs::File, std::fs::File) {
+    use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).expect("openpt");
+    grantpt(&master).expect("grantpt");
+    unlockpt(&master).expect("unlockpt");
+    let name = ptsname(&master, Vec::new()).expect("ptsname");
+    let slave = rustix::fs::open(
+        name.as_c_str(),
+        rustix::fs::OFlags::RDWR | rustix::fs::OFlags::NOCTTY,
+        rustix::fs::Mode::empty(),
+    )
+    .expect("open pty slave");
+    (master.into(), slave.into())
+}
+
+#[test]
+fn mcp_refuses_to_start_when_stdin_is_a_pty() {
+    use std::io::IsTerminal;
+    use std::process::{Command, Stdio};
+
+    let (master, slave) = open_pty_pair();
+    assert!(slave.is_terminal());
+    let output = Command::new(env!("CARGO_BIN_EXE_imsg-mcp"))
+        .stdin(slave)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("spawn imsg-mcp under pty");
+    let _master = master;
+    assert!(
+        !output.status.success(),
+        "imsg-mcp must refuse a TTY stdin: {output:?}"
+    );
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(err.contains("terminal"), "{err}");
+}
+
 #[test]
 fn license_resource_includes_section_2() {
     let state = temp_state();

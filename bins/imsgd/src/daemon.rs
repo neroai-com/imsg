@@ -299,6 +299,7 @@ fn dispatch(
         "hello" => Ok(json!({
             "protocol": "imsgd-1",
             "version": env!("CARGO_PKG_VERSION"),
+            "stdin_is_terminal": crate::tty::stdin_is_terminal(),
         })),
         "doctor" => doctor(state_dir),
         "status" => status(inner, state_dir),

@@ -478,6 +478,66 @@ fn insecure_baa_url_fails_start() {
     }
 }
 
+fn open_pty_pair() -> (std::fs::File, std::fs::File) {
+    use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).expect("openpt");
+    grantpt(&master).expect("grantpt");
+    unlockpt(&master).expect("unlockpt");
+    let name = ptsname(&master, Vec::new()).expect("ptsname");
+    let slave = rustix::fs::open(
+        name.as_c_str(),
+        rustix::fs::OFlags::RDWR | rustix::fs::OFlags::NOCTTY,
+        rustix::fs::Mode::empty(),
+    )
+    .expect("open pty slave");
+    (master.into(), slave.into())
+}
+
+#[test]
+fn daemon_under_pty_detaches_stdin_and_cannot_write_approvals() {
+    use std::io::IsTerminal;
+    use std::process::{Command, Stdio};
+
+    let state = temp_state();
+    seed_ledger(&state);
+    let runtime = state.join("run");
+    let (master, slave) = open_pty_pair();
+    assert!(
+        slave.is_terminal(),
+        "pty slave must be a terminal before the daemon detaches"
+    );
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_imsgd"))
+        .arg("--mock")
+        .env("IMSG_STATE_DIR", &state)
+        .env("IMSG_RUNTIME_DIR", &runtime)
+        .stdin(slave)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn imsgd under pty");
+    let _master = master;
+
+    let sock = runtime.join("imsgd.sock");
+    let mut hello = None;
+    for _ in 0..100 {
+        if sock.exists() {
+            if let Ok(value) = rpc_call(&sock, "hello", json!({})) {
+                hello = Some(value);
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let hello = hello.expect("daemon hello under pty");
+    assert_eq!(hello["stdin_is_terminal"], false);
+    assert_no_circuit_breaker_approvals(&state);
+
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_no_circuit_breaker_approvals(&state);
+}
+
 #[test]
 fn permissive_secret_file_fails_start() {
     let state = temp_state();

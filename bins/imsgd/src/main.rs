@@ -7,7 +7,18 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let mut args: Vec<String> = env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
+    let grant_send = args.first().map(String::as_str) == Some("grant-send");
+    let help = args.iter().any(|a| a == "--help" || a == "-h");
+    // Daemon mode detaches before any other work so a TTY launch cannot
+    // make stdin().is_terminal() true. `grant-send` stays on the operator
+    // terminal; that helper is not the long-lived daemon.
+    if !grant_send && !help {
+        if let Err(e) = imsgd::tty::detach_stdin_from_terminal() {
+            eprintln!("imsgd: cannot detach stdin from the terminal: {e}");
+            return ExitCode::from(1);
+        }
+    }
+    if help {
         eprintln!(
             "imsgd — account daemon for one IMSG_STATE_DIR\n\
              usage:\n\

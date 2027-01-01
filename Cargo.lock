@@ -714,6 +714,7 @@ name = "imsg-mcp"
 version = "0.2.0"
 dependencies = [
  "imsgd",
+ "rustix",
  "serde",
  "serde_json",
 ]

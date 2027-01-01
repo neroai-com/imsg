@@ -40,8 +40,19 @@ pub fn daemon_socket() -> Result<PathBuf, String> {
     Ok(socket_path(&runtime))
 }
 
+/// True when this process stdin is a terminal.
+pub fn stdin_is_terminal() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdin().is_terminal()
+}
+
 /// Run the stdio MCP loop.
 pub fn run_stdio() -> std::io::Result<()> {
+    if stdin_is_terminal() {
+        return Err(std::io::Error::other(
+            "stdin is a terminal; imsg-mcp reads JSON-RPC from a pipe only",
+        ));
+    }
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     let socket = daemon_socket().unwrap_or_else(|_| PathBuf::from("imsgd.sock"));
