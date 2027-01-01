@@ -870,6 +870,10 @@ fn grant_send_refuses_non_tty_stdin_and_succeeds_on_a_pty() {
         !crafted_err.contains('\r'),
         "preview must not contain CR: {crafted_err:?}"
     );
+    assert!(
+        !crafted_err.contains('\u{9b}'),
+        "preview must not contain C1: {crafted_err:?}"
+    );
     assert!(!state.join("imsgd-send-grant.json").exists());
     assert!(daemon.mock_sends().is_empty());
 

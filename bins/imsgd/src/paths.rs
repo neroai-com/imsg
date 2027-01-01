@@ -115,45 +115,242 @@ pub fn refuse_ancestor_meta(uid: u32, mode: u32, daemon_uid: u32) -> Result<()> 
     Ok(())
 }
 
-/// Walk every ancestor of `dir` after canonicalize.
-pub fn refuse_ancestors(dir: &Path) -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    let daemon_uid = rustix::process::geteuid().as_raw();
-    let mut cursor = if dir.exists() {
-        dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf())
-    } else {
-        dir.to_path_buf()
-    };
-    // Ancestors are the parents. The directory itself is checked by the caller.
-    if !cursor.pop() {
-        return Ok(());
-    }
-    loop {
-        if cursor.exists() {
-            let canon = cursor.canonicalize().unwrap_or_else(|_| cursor.clone());
-            for ancestor in canon.ancestors() {
-                if ancestor.as_os_str().is_empty() {
-                    continue;
-                }
-                let meta = std::fs::symlink_metadata(ancestor).map_err(|e| {
-                    DaemonError::new(
-                        "IMSG_INVALID_ARGUMENT",
-                        format!("stat ancestor {}: {e}", ancestor.display()),
-                        false,
-                    )
-                })?;
-                refuse_ancestor_meta(meta.uid(), meta.mode(), daemon_uid)?;
+/// One injected ancestor observation. Only `NotFound` is skipped.
+#[derive(Clone, Copy, Debug)]
+pub enum AncestorStep {
+    Verified { uid: u32, mode: u32 },
+    NotFound,
+    PermissionDenied,
+    CanonicalizeFailed,
+}
+
+/// Evaluate injected ancestor observations. Zero verified ancestors is a refusal.
+pub fn refuse_ancestor_steps(steps: &[AncestorStep], daemon_uid: u32) -> Result<()> {
+    let mut verified = 0usize;
+    for step in steps {
+        match step {
+            AncestorStep::NotFound => {}
+            AncestorStep::PermissionDenied => {
+                return Err(DaemonError::new(
+                    "IMSG_INVALID_ARGUMENT",
+                    "ancestor stat failed: permission denied",
+                    false,
+                ));
             }
-            return Ok(());
+            AncestorStep::CanonicalizeFailed => {
+                return Err(DaemonError::new(
+                    "IMSG_INVALID_ARGUMENT",
+                    "ancestor canonicalize failed",
+                    false,
+                ));
+            }
+            AncestorStep::Verified { uid, mode } => {
+                refuse_ancestor_meta(*uid, *mode, daemon_uid)?;
+                verified += 1;
+            }
         }
-        if !cursor.pop() {
-            return Ok(());
-        }
+    }
+    if verified == 0 {
+        return Err(DaemonError::new(
+            "IMSG_INVALID_ARGUMENT",
+            "no ancestor could be verified",
+            false,
+        ));
+    }
+    Ok(())
+}
+
+fn stat_ancestor(path: &Path) -> Result<Option<std::fs::Metadata>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(DaemonError::new(
+            "IMSG_INVALID_ARGUMENT",
+            format!("stat ancestor {}: {err}", path.display()),
+            false,
+        )),
     }
 }
 
-/// Replace C0 (except newline), DEL, and C1 so a grant preview cannot emit
-/// terminal control sequences.
+fn canonicalize_ancestor(path: &Path) -> Result<PathBuf> {
+    path.canonicalize().map_err(|err| {
+        DaemonError::new(
+            "IMSG_INVALID_ARGUMENT",
+            format!("canonicalize {}: {err}", path.display()),
+            false,
+        )
+    })
+}
+
+/// Walk every ancestor of `dir` after canonicalize. Fail closed.
+pub fn refuse_ancestors(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let daemon_uid = rustix::process::geteuid().as_raw();
+    let start = match stat_ancestor(dir)? {
+        Some(_) => canonicalize_ancestor(dir)?,
+        None => dir.to_path_buf(),
+    };
+    let mut cursor = start;
+    if !cursor.pop() {
+        return Err(DaemonError::new(
+            "IMSG_INVALID_ARGUMENT",
+            "no ancestor could be verified",
+            false,
+        ));
+    }
+    let mut steps = Vec::new();
+    loop {
+        match stat_ancestor(&cursor)? {
+            None => {
+                steps.push(AncestorStep::NotFound);
+                if !cursor.pop() {
+                    break;
+                }
+            }
+            Some(_) => {
+                let canon = canonicalize_ancestor(&cursor)?;
+                for ancestor in canon.ancestors() {
+                    if ancestor.as_os_str().is_empty() {
+                        continue;
+                    }
+                    let meta = stat_ancestor(ancestor)?.ok_or_else(|| {
+                        DaemonError::new(
+                            "IMSG_INVALID_ARGUMENT",
+                            format!("ancestor {} disappeared", ancestor.display()),
+                            false,
+                        )
+                    })?;
+                    steps.push(AncestorStep::Verified {
+                        uid: meta.uid(),
+                        mode: meta.mode(),
+                    });
+                }
+                break;
+            }
+        }
+    }
+    refuse_ancestor_steps(&steps, daemon_uid)
+}
+
+/// Render the grant-send preview, then sanitize the whole string once.
+pub fn format_grant_preview(draft: &serde_json::Value) -> String {
+    let preview = draft
+        .get("preview")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    let mut out = String::from("Send draft preview (no secrets):\n  recipients:\n");
+    match preview.get("recipients").and_then(|v| v.as_array()) {
+        Some(recipients) if !recipients.is_empty() => {
+            for recipient in recipients {
+                let text = recipient
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| recipient.to_string());
+                out.push_str("    ");
+                out.push_str(&text);
+                out.push('\n');
+            }
+        }
+        _ => out.push_str("    (none)\n"),
+    }
+    let body = preview.get("body").and_then(|v| v.as_str()).unwrap_or("");
+    out.push_str("  body:\n");
+    out.push_str(body);
+    out.push('\n');
+    let subject = preview
+        .get("subject")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    out.push_str("  subject:\n");
+    out.push_str(subject);
+    out.push('\n');
+    if let Some(action) = preview.get("action").and_then(|v| v.as_str()) {
+        out.push_str("  action: ");
+        out.push_str(action);
+        out.push('\n');
+    }
+    if let Some(file_ref) = preview.get("file_ref").and_then(|v| v.as_str()) {
+        out.push_str("  file_ref: ");
+        out.push_str(file_ref);
+        out.push('\n');
+    }
+    if let Some(file_sha256) = preview.get("file_sha256").and_then(|v| v.as_str()) {
+        out.push_str("  file_sha256: ");
+        out.push_str(file_sha256);
+        out.push('\n');
+    }
+    if let Some(caption) = preview.get("caption").and_then(|v| v.as_str()) {
+        out.push_str("  caption:\n");
+        out.push_str(caption);
+        out.push('\n');
+    }
+    if let Some(payload) = preview.get("payload") {
+        out.push_str("  payload: ");
+        push_preview_value(&mut out, payload);
+        out.push('\n');
+    }
+    match preview.get("attachments").and_then(|v| v.as_array()) {
+        Some(attachments) if !attachments.is_empty() => {
+            for att in attachments {
+                let name = att
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("attachment");
+                let size = att
+                    .get("size")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "unknown".into());
+                out.push_str("  attachment: ");
+                out.push_str(name);
+                out.push_str(" (");
+                out.push_str(&size);
+                out.push_str(" bytes)\n");
+            }
+        }
+        _ => out.push_str("  attachments: none\n"),
+    }
+    escape_preview_text(&out)
+}
+
+fn push_preview_value(out: &mut String, value: &serde_json::Value) {
+    match value {
+        serde_json::Value::String(text) => out.push_str(text),
+        serde_json::Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                push_preview_value(out, item);
+            }
+            out.push(']');
+        }
+        serde_json::Value::Object(map) => {
+            out.push('{');
+            for (i, (key, item)) in map.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(key);
+                out.push_str(": ");
+                push_preview_value(out, item);
+            }
+            out.push('}');
+        }
+        other => out.push_str(&other.to_string()),
+    }
+}
+
+fn is_bidi_or_separator(code: u32) -> bool {
+    matches!(
+        code,
+        0x061C | 0x200E | 0x200F | 0x2028 | 0x2029 | 0x202A..=0x202E | 0x2066..=0x2069
+    )
+}
+
+/// Replace C0 (except newline), DEL, C1, and bidi/format controls so a grant
+/// preview cannot emit terminal or direction-changing sequences.
 pub fn escape_preview_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
@@ -163,6 +360,8 @@ pub fn escape_preview_text(input: &str) -> String {
         let c1 = (0x80..=0x9f).contains(&code);
         if c0 || del || c1 {
             out.push_str(&format!("\\x{code:02x}"));
+        } else if is_bidi_or_separator(code) {
+            out.push_str(&format!("\\u{{{code:04X}}}"));
         } else {
             out.push(ch);
         }
@@ -721,5 +920,125 @@ mod tests {
         assert!(!escaped.contains('\u{9b}'), "{escaped:?}");
         assert!(escaped.contains('\n'), "{escaped:?}");
         assert!(escaped.contains("keep"), "{escaped:?}");
+    }
+
+    #[test]
+    fn grant_preview_sanitizes_the_whole_string_once() {
+        let draft = serde_json::json!({
+            "preview": {
+                "recipients": ["tel:+15550100\u{1b}[31m\r"],
+                "body": "body\u{1b}[0m\r\u{9b}",
+                "subject": "sub\rject\u{1b}",
+                "action": "send_message\u{1b}[31m\r\u{9b}",
+                "file_ref": "note\r.txt",
+                "file_sha256": "abcd\u{1b}[31m\r\u{9b}",
+                "caption": "cap\rtion",
+                "payload": {"text": "pay\u{1b}[31m\rload\u{9b}"},
+                "attachments": [{"name": "att\u{1b}\r\u{9b}.bin", "size": 4}]
+            }
+        });
+        let printed = format_grant_preview(&draft);
+        assert!(!printed.as_bytes().contains(&0x1b), "{printed:?}");
+        assert!(!printed.contains('\r'), "{printed:?}");
+        assert!(!printed.contains('\u{9b}'), "{printed:?}");
+        assert!(!printed.contains('\u{7f}'), "{printed:?}");
+        assert!(printed.contains("send_message"), "{printed:?}");
+        assert!(printed.contains("abcd"), "{printed:?}");
+        assert!(printed.contains("payload"), "{printed:?}");
+    }
+
+    #[test]
+    fn preview_escape_renders_each_bidi_and_separator_class() {
+        let classes: &[(&str, char)] = &[
+            ("bidi-202a-202e", '\u{202A}'),
+            ("bidi-202a-202e", '\u{202E}'),
+            ("isolate-2066-2069", '\u{2066}'),
+            ("isolate-2066-2069", '\u{2069}'),
+            ("mark-200e", '\u{200E}'),
+            ("mark-200f", '\u{200F}'),
+            ("mark-061c", '\u{061C}'),
+            ("sep-2028", '\u{2028}'),
+            ("sep-2029", '\u{2029}'),
+        ];
+        for (class, ch) in classes {
+            let raw = format!("left{ch}right");
+            let escaped = escape_preview_text(&raw);
+            assert!(!escaped.contains(*ch), "{class}: {escaped:?}");
+            let visible = format!("\\u{{{:04X}}}", *ch as u32);
+            assert!(escaped.contains(&visible), "{class}: {escaped:?}");
+        }
+        let draft = serde_json::json!({
+            "preview": {
+                "action": "send\u{202E}message",
+                "payload": {"text": "pay\u{2066}load\u{2028}"}
+            }
+        });
+        let printed = format_grant_preview(&draft);
+        assert!(!printed.contains('\u{202E}'), "{printed:?}");
+        assert!(!printed.contains('\u{2066}'), "{printed:?}");
+        assert!(!printed.contains('\u{2028}'), "{printed:?}");
+        assert!(printed.contains("\\u{202E}"), "{printed:?}");
+        assert!(printed.contains("\\u{2066}"), "{printed:?}");
+        assert!(printed.contains("\\u{2028}"), "{printed:?}");
+    }
+
+    #[test]
+    fn ancestor_steps_fail_closed_on_injected_errors() {
+        let daemon = 1000;
+        refuse_ancestor_steps(
+            &[
+                AncestorStep::NotFound,
+                AncestorStep::Verified {
+                    uid: 0,
+                    mode: 0o755,
+                },
+            ],
+            daemon,
+        )
+        .unwrap();
+        let denied = refuse_ancestor_steps(&[AncestorStep::PermissionDenied], daemon).unwrap_err();
+        assert!(denied.body.message.contains("permission denied"));
+        let canon = refuse_ancestor_steps(&[AncestorStep::CanonicalizeFailed], daemon).unwrap_err();
+        assert!(canon.body.message.contains("canonicalize"));
+        let none = refuse_ancestor_steps(&[AncestorStep::NotFound], daemon).unwrap_err();
+        assert!(none.body.message.contains("no ancestor"));
+        let empty = refuse_ancestor_steps(&[], daemon).unwrap_err();
+        assert!(empty.body.message.contains("no ancestor"));
+    }
+
+    #[test]
+    fn refuse_ancestors_fails_closed_on_permission_and_canonicalize_errors() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let root = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".into()))
+            .join(".cache")
+            .join("imsgd-tests");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let parent = root.join(format!("anc-deny-{nanos}-{}", std::process::id()));
+        let child = parent.join("state");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let denied = refuse_ancestors(&child);
+        let _ = std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::remove_dir_all(&parent);
+        let denied = denied.unwrap_err();
+        assert_eq!(denied.body.code, "IMSG_INVALID_ARGUMENT");
+
+        let dangling = root.join(format!("anc-dangle-{nanos}-{}", std::process::id()));
+        let _ = std::fs::remove_file(&dangling);
+        symlink(root.join("missing-ancestor-target"), &dangling).unwrap();
+        let canon_err = refuse_ancestors(&dangling).unwrap_err();
+        let _ = std::fs::remove_file(&dangling);
+        assert_eq!(canon_err.body.code, "IMSG_INVALID_ARGUMENT");
+        assert!(
+            canon_err.body.message.contains("canonicalize"),
+            "{}",
+            canon_err.body.message
+        );
     }
 }

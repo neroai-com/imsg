@@ -905,6 +905,12 @@ fn consumed_grant_name() -> Result<String> {
     Ok(format!(".imsgd-send-grant.consumed.{}", csprng_hex()?))
 }
 
+fn grant_slot_name(name: &str) -> bool {
+    name == "imsgd-send-grant.json"
+        || name.starts_with(".imsgd-send-grant.consumed.")
+        || name.starts_with(".imsgd-send-grant.corrupt-")
+}
+
 fn purge_stale_grant_files(state_dir: &Path) -> Result<usize> {
     let entries = std::fs::read_dir(state_dir).map_err(|e| {
         DaemonError::new(
@@ -932,7 +938,12 @@ fn purge_stale_grant_files(state_dir: &Path) -> Result<usize> {
             )
         })?;
         if meta.file_type().is_symlink() {
-            // Unlink the link itself. Never follow it.
+            if !grant_slot_name(&name) {
+                // Leave unexpected entries in place. verify_secret_modes
+                // fails closed on a remaining symlink.
+                continue;
+            }
+            // Unlink the grant-slot link itself. Never follow it.
             std::fs::remove_file(entry.path()).map_err(|e| {
                 DaemonError::new(
                     "IMSG_INVALID_ARGUMENT",
@@ -1663,25 +1674,65 @@ mod tests {
     }
 
     #[test]
-    fn grant_dir_symlink_is_unlinked_without_blocking_startup() {
+    fn grant_slot_symlink_is_unlinked_without_blocking_startup() {
         let state = temp_state();
         seed_ledger(&state);
         let target = state.join("outside-target.txt");
         std::fs::write(&target, b"keep-me").unwrap();
-        let link = state.join("sneaky-link");
+        let link = state.join("imsgd-send-grant.json");
         symlink(&target, &link).unwrap();
         let daemon = Daemon::start(DaemonConfig {
             state_dir: state.clone(),
             runtime_dir: state.join("run"),
             mock: true,
         })
-        .expect("symlink in the grant dir must not block startup");
+        .expect("grant-slot symlink must not block startup");
         assert!(
             std::fs::symlink_metadata(&link).is_err(),
-            "symlink must be unlinked, not followed"
+            "grant-slot symlink must be unlinked, not followed"
         );
         assert_eq!(std::fs::read(&target).unwrap(), b"keep-me");
         assert!(daemon.mock_sends().is_empty());
+        drop(daemon);
+    }
+
+    #[test]
+    fn unexpected_state_entry_is_not_deleted_at_startup() {
+        let state = temp_state();
+        seed_ledger(&state);
+        let kept = state.join("notes.txt");
+        std::fs::write(&kept, b"leave-me").unwrap();
+        let target = state.join("outside-target.txt");
+        std::fs::write(&target, b"keep-me").unwrap();
+        let link = state.join("sneaky-link");
+        symlink(&target, &link).unwrap();
+        let err = match Daemon::start(DaemonConfig {
+            state_dir: state.clone(),
+            runtime_dir: state.join("run"),
+            mock: true,
+        }) {
+            Ok(_) => panic!("unexpected symlink must fail closed"),
+            Err(err) => err,
+        };
+        assert_eq!(err.body.code, "IMSG_INVALID_ARGUMENT");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "unexpected symlink must be left in place"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep-me");
+        assert_eq!(std::fs::read(&kept).unwrap(), b"leave-me");
+
+        std::fs::remove_file(&link).unwrap();
+        let daemon = Daemon::start(DaemonConfig {
+            state_dir: state.clone(),
+            runtime_dir: state.join("run"),
+            mock: true,
+        })
+        .expect("unexpected regular file must not block startup");
+        assert_eq!(std::fs::read(&kept).unwrap(), b"leave-me");
         drop(daemon);
     }
 
