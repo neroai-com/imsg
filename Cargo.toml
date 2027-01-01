@@ -51,6 +51,7 @@ hex = "0.4"
 
 # HTTP & TLS
 ureq = { version = "2", features = ["json", "tls"], default-features = false, optional = true }
+url = { version = "2", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"], optional = true }
 rustls-pemfile = { version = "2", optional = true }
 webpki-roots = { version = "0.26", optional = true }
@@ -72,6 +73,9 @@ zeroize = { version = "1", features = ["derive"] }
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.2", features = ["js"] }
 getrandom04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [build-dependencies]
 prost-build = "0.13"
@@ -120,6 +124,7 @@ full = [
     "cbc",
     "rand",
     "ureq",
+    "url",
     "rustls",
     "rustls-pemfile",
     "webpki-roots",

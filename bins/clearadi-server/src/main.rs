@@ -119,10 +119,12 @@ fn is_loopback_bind(addr: &str) -> bool {
     } else {
         addr
     };
-    host == "127.0.0.1"
-        || host.starts_with("127.")
-        || host.eq_ignore_ascii_case("localhost")
-        || host == "::1"
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
 }
 
 fn default_state_dir() -> PathBuf {
@@ -952,10 +954,14 @@ mod tests {
         assert!(validate_serve_options(&safe_opts).is_ok());
 
         assert!(is_loopback_bind("127.0.0.1:6969"));
+        assert!(is_loopback_bind("127.0.0.2:6969"));
         assert!(is_loopback_bind("[::1]:6969"));
         assert!(is_loopback_bind("localhost:6969"));
         assert!(!is_loopback_bind("0.0.0.0:6969"));
         assert!(!is_loopback_bind("192.168.1.10:6969"));
+        assert!(!is_loopback_bind("127.example.com:6969"));
+        assert!(!is_loopback_bind("127.0.0.1.example.com:6969"));
+        assert!(!is_loopback_bind("localhost.:6969"));
 
         let argv_token = vec![
             "clearadi-server".into(),

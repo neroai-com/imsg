@@ -23,11 +23,27 @@ export function isAuthorized(request, env) {
   return ctEq(auth, `Bearer ${token}`);
 }
 
+function ipv4Octets(host) {
+  const parts = host.split('.');
+  if (parts.length !== 4) return null;
+  const octets = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const value = Number(part);
+    if (value > 255) return null;
+    octets.push(value);
+  }
+  return octets;
+}
+
 export function isLoopbackHostname(hostname) {
   const host = String(hostname || '')
     .replace(/^\[|\]$/g, '')
     .toLowerCase();
-  return host === 'localhost' || host === '::1' || host === '127.0.0.1' || host.startsWith('127.');
+  if (host === 'localhost') return true;
+  if (host === '::1' || host === '0:0:0:0:0:0:0:1') return true;
+  const octets = ipv4Octets(host);
+  return Boolean(octets && octets[0] === 127);
 }
 
 // Cloudflare terminates TLS at the edge, so the isolate never binds a socket.

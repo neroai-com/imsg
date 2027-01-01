@@ -46,6 +46,10 @@ test('plain HTTP is allowed only on loopback', () => {
   assert.equal(tlsOrLoopbackAllowed({ url: 'http://[::1]:8787/' }), true);
   assert.equal(tlsOrLoopbackAllowed({ url: 'http://anisette.example/healthz' }), false);
   assert.equal(tlsOrLoopbackAllowed({ url: 'http://192.168.1.10:8787/' }), false);
+  assert.equal(tlsOrLoopbackAllowed({ url: 'http://127.example.com/healthz' }), false);
+  assert.equal(tlsOrLoopbackAllowed({ url: 'http://127.0.0.1.example.com/' }), false);
+  assert.equal(tlsOrLoopbackAllowed({ url: 'http://localhost./' }), false);
+  assert.equal(tlsOrLoopbackAllowed({ url: 'http://127.0.0.2:8787/healthz' }), true);
 });
 
 test('health check leaks nothing beyond ok', async () => {

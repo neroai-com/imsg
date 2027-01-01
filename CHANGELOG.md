@@ -12,6 +12,8 @@ All notable changes to `imsg` are documented in this file.
 - `imsg kt inspect` redacts `push_token_hex` and reports `"kt_verified": null`. Docs and `imsg status` state that Key Transparency is library-only and is not enforced on peer keys.
 - `deploy/com.ehmo.imsg.plist` writes logs to `~/Library/Logs/imsg/` (`0700`) instead of `/tmp`.
 - `worker/` requires `API_TOKEN` (fail closed when unset), compares Bearer tokens in constant time, and leaves only `/healthz` unauthenticated with a body of `{"ok":true}`. Non-loopback plain-HTTP requests are refused; production worker traffic must be HTTPS.
+- BAA signer URLs are parsed once with the WHATWG `url` crate and the same parsed URL is used for the HTTP request. Backslash authorities and non-loopback lookalikes are rejected. Loopback checks use `IpAddr::is_loopback()` or an exact `localhost` match.
+- Login and registration circuit breakers cover `imsg twofa`, fail closed when `attempt_ledger.json` is missing or corrupt after the state directory is initialized, and replace reusable environment overrides with single-use `0600` approval files created by interactive `imsg approve`. `listen --auto-renew` uses a dedicated non-force renewal path.
 
 ## [0.2.0] - 2026-12-28
 

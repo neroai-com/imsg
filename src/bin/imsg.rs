@@ -33,7 +33,10 @@ use imsg::messages::{
 };
 use imsg::nac::{NacProvider, PureRustNacProvider};
 use imsg::ngm::NgmIdentity;
-use imsg::store::{AttemptLedger, LocalStore, StateDirLock, StoredMessage};
+use imsg::store::{
+    consume_operator_approval, write_operator_approval, ApprovalAction, AttemptLedger, LocalStore,
+    StateDirLock, StoredMessage,
+};
 use imsg::{ckks, kt, msgtext, pcs, pcs_zone, recover, statuskit};
 use rand::RngCore;
 use serde_json::json;
@@ -661,7 +664,7 @@ fn cmd_login(dir: &Path) -> Result<i32> {
     let outcome = match client.login(&email, &password, &mut *ani) {
         Ok(outcome) => outcome,
         Err(e) => {
-            let _ = record_login_failure(dir);
+            record_login_failure(dir)?;
             return Err(e);
         }
     };
@@ -670,7 +673,7 @@ fn cmd_login(dir: &Path) -> Result<i32> {
     let _ = save_config(dir, &cfg);
     if outcome == AuthOutcome::NeedsTwoFactor {
         if let Err(e) = client.trigger_2fa(&mut *ani) {
-            let _ = record_login_failure(dir);
+            record_login_failure(dir)?;
             return Err(e);
         }
         client.save_state(&client_state_path(dir))?;
@@ -679,7 +682,7 @@ fn cmd_login(dir: &Path) -> Result<i32> {
     }
     let _ = client.mme_login(&email, &headers.unique_device_id, &mut *ani);
     client.save_state(&client_state_path(dir))?;
-    let _ = record_login_success(dir);
+    record_login_success(dir)?;
     println!(
         "login OK: dsid={}",
         client
@@ -691,6 +694,7 @@ fn cmd_login(dir: &Path) -> Result<i32> {
 }
 
 fn cmd_twofa(dir: &Path, code: &str) -> Result<()> {
+    guard_twofa_login(dir)?;
     let email = match resolve_email(dir) {
         Ok(e) => e,
         Err(_) => prompt_line("Apple ID email: ")?,
@@ -702,16 +706,28 @@ fn cmd_twofa(dir: &Path, code: &str) -> Result<()> {
     let (headers, adi_identifier) = device_identity(dir)?;
     let mut ani = anisette(dir, &adi_identifier)?;
     let mut client = load_client(dir)?;
-    client.submit_2fa(code, &mut *ani)?;
+    record_login_attempt(dir)?;
+    if let Err(e) = client.submit_2fa(code, &mut *ani) {
+        record_login_failure(dir)?;
+        return Err(e);
+    }
     std::thread::sleep(Duration::from_secs(1));
-    let outcome = client.login(&email, &password, &mut *ani)?;
+    let outcome = match client.login(&email, &password, &mut *ani) {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            record_login_failure(dir)?;
+            return Err(e);
+        }
+    };
     if outcome == AuthOutcome::NeedsTwoFactor {
+        record_login_failure(dir)?;
         return Err(IMessageError::Auth(
             "2FA still required after code submission".into(),
         ));
     }
     let _ = client.mme_login(&email, &headers.unique_device_id, &mut *ani);
     client.save_state(&client_state_path(dir))?;
+    record_login_success(dir)?;
     println!(
         "2FA complete; session saved (dsid={})",
         client
@@ -943,6 +959,7 @@ fn cmd_setup(dir: &Path) -> Result<()> {
         if reuse.eq_ignore_ascii_case("n") || reuse.eq_ignore_ascii_case("no") {
             let email = prompt_line("Apple ID email: ")?;
             let password = prompt_password("Apple ID password: ")?;
+            write_operator_approval(dir, ApprovalAction::Relogin, &hardware_serial(dir))?;
             setup_login_flow(dir, &email, &password, &mut cfg)?;
         }
     } else {
@@ -1125,7 +1142,7 @@ fn setup_login_flow(dir: &Path, email: &str, password: &str, cfg: &mut CliConfig
     let outcome = match client.login(email, password, &mut *ani) {
         Ok(outcome) => outcome,
         Err(e) => {
-            let _ = record_login_failure(dir);
+            record_login_failure(dir)?;
             return Err(e);
         }
     };
@@ -1133,25 +1150,27 @@ fn setup_login_flow(dir: &Path, email: &str, password: &str, cfg: &mut CliConfig
     save_config(dir, cfg)?;
     if outcome == AuthOutcome::NeedsTwoFactor {
         if let Err(e) = client.trigger_2fa(&mut *ani) {
-            let _ = record_login_failure(dir);
+            record_login_failure(dir)?;
             return Err(e);
         }
         client.save_state(&client_state_path(dir))?;
         println!("Apple sent a 6-digit verification code to your trusted device.");
         let code = prompt_line("Enter 6-digit 2FA code: ")?;
         if let Err(e) = client.submit_2fa(&code, &mut *ani) {
-            let _ = record_login_failure(dir);
+            record_login_failure(dir)?;
             return Err(e);
         }
+        guard_twofa_login(dir)?;
+        record_login_attempt(dir)?;
         let outcome2 = match client.login(email, password, &mut *ani) {
             Ok(outcome) => outcome,
             Err(e) => {
-                let _ = record_login_failure(dir);
+                record_login_failure(dir)?;
                 return Err(e);
             }
         };
         if outcome2 == AuthOutcome::NeedsTwoFactor {
-            let _ = record_login_failure(dir);
+            record_login_failure(dir)?;
             return Err(IMessageError::Auth(
                 "2FA still required after submitting code".into(),
             ));
@@ -1159,7 +1178,7 @@ fn setup_login_flow(dir: &Path, email: &str, password: &str, cfg: &mut CliConfig
     }
     let _ = client.mme_login(email, &headers.unique_device_id, &mut *ani);
     client.save_state(&client_state_path(dir))?;
-    let _ = record_login_success(dir);
+    record_login_success(dir)?;
     println!(
         "Signed in as {email} (dsid={})",
         client
@@ -1578,38 +1597,78 @@ fn client_has_valid_session(dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn env_flag_enabled(name: &str) -> bool {
-    matches!(std::env::var(name).ok().as_deref(), Some("1"))
+fn client_needs_2fa(dir: &Path) -> bool {
+    load_client(dir)
+        .ok()
+        .and_then(|c| c.login_session().map(|l| l.needs_2fa))
+        .unwrap_or(false)
 }
 
-fn guard_fresh_login(dir: &Path) -> Result<()> {
-    let ledger = AttemptLedger::load(dir)?;
-    let now = now_unix_secs();
-    ledger.check_login_cooldown(now)?;
-    if client_has_valid_session(dir) && !env_flag_enabled("IMSG_ALLOW_RELOGIN") {
+fn load_guard_ledger(dir: &Path) -> Result<AttemptLedger> {
+    match AttemptLedger::load(dir) {
+        Ok(ledger) => Ok(ledger),
+        Err(e) => {
+            if consume_operator_approval(dir, ApprovalAction::ReseedLedger, &hardware_serial(dir))
+                .is_ok()
+            {
+                let ledger = AttemptLedger::default();
+                ledger.save(dir)?;
+                Ok(ledger)
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
+fn guard_twofa_login(dir: &Path) -> Result<()> {
+    let ledger = load_guard_ledger(dir)?;
+    ledger.check_login_cooldown(now_unix_secs())?;
+    if client_has_valid_session(dir) {
         return Err(IMessageError::Auth(
-            "valid client.json session already exists; refusing fresh login to protect Anisette machine IDs \
-             (set IMSG_ALLOW_RELOGIN=1 after any failure cooldown to override)"
+            "valid client.json session already exists; refusing twofa re-login to protect Anisette machine IDs"
                 .into(),
+        ));
+    }
+    if !client_needs_2fa(dir) {
+        return Err(IMessageError::Auth(
+            "imsg twofa is allowed only while a login session is pending 2FA".into(),
         ));
     }
     Ok(())
 }
 
+fn guard_fresh_login(dir: &Path) -> Result<()> {
+    let ledger = load_guard_ledger(dir)?;
+    ledger.check_login_cooldown(now_unix_secs())?;
+    if client_has_valid_session(dir) {
+        consume_operator_approval(dir, ApprovalAction::Relogin, &hardware_serial(dir)).map_err(
+            |_| {
+                IMessageError::Auth(
+                    "valid client.json session already exists; refusing fresh login to protect Anisette machine IDs \
+                     (create a single-use approval with `imsg approve relogin`)"
+                        .into(),
+                )
+            },
+        )?;
+    }
+    Ok(())
+}
+
 fn record_login_attempt(dir: &Path) -> Result<()> {
-    let mut ledger = AttemptLedger::load(dir)?;
+    let mut ledger = load_guard_ledger(dir)?;
     ledger.record_login_attempt(now_unix_secs());
     ledger.save(dir)
 }
 
 fn record_login_failure(dir: &Path) -> Result<()> {
-    let mut ledger = AttemptLedger::load(dir)?;
+    let mut ledger = load_guard_ledger(dir)?;
     ledger.record_login_failure(now_unix_secs());
     ledger.save(dir)
 }
 
 fn record_login_success(dir: &Path) -> Result<()> {
-    let mut ledger = AttemptLedger::load(dir)?;
+    let mut ledger = load_guard_ledger(dir)?;
     ledger.record_login_success(now_unix_secs());
     ledger.save(dir)
 }
@@ -1628,38 +1687,64 @@ fn hardware_serial(dir: &Path) -> String {
 }
 
 fn guard_register_attempt(dir: &Path, operator_force: bool) -> Result<()> {
-    if operator_force && !env_flag_enabled("IMSG_CONFIRM_FORCE_REGISTER") {
-        return Err(IMessageError::Ids(
-            "register --force requires IMSG_CONFIRM_FORCE_REGISTER=1 to confirm spending another IDS registration slot"
-                .into(),
-        ));
+    let serial = hardware_serial(dir);
+    if operator_force {
+        consume_operator_approval(dir, ApprovalAction::RegisterForce, &serial).map_err(|_| {
+            IMessageError::Ids(
+                "register --force requires a single-use approval file; run `imsg approve register-force` on an interactive terminal"
+                    .into(),
+            )
+        })?;
     }
-    let ledger = AttemptLedger::load(dir)?;
+    let ledger = load_guard_ledger(dir)?;
     let now = now_unix_secs();
     ledger.check_register_cooldown(now)?;
-    ledger.check_register_slot_cap(
-        &hardware_serial(dir),
-        env_flag_enabled("IMSG_OVERRIDE_REGISTER_SLOT_CAP"),
-    )?;
+    if ledger.check_register_slot_cap(&serial, false).is_err() {
+        consume_operator_approval(dir, ApprovalAction::RegisterSlotOverride, &serial).map_err(
+            |_| {
+                IMessageError::Ids(format!(
+                    "registration attempt cap reached for serial {serial}; refusing to protect Apple's ~10 registrations per serial \
+                     (run `imsg approve register-slot-override` on an interactive terminal)"
+                ))
+            },
+        )?;
+    }
     Ok(())
 }
 
 fn record_register_attempt(dir: &Path) -> Result<()> {
-    let mut ledger = AttemptLedger::load(dir)?;
+    let mut ledger = load_guard_ledger(dir)?;
     ledger.record_register_attempt(&hardware_serial(dir), now_unix_secs());
     ledger.save(dir)
 }
 
 fn record_register_failure(dir: &Path) -> Result<()> {
-    let mut ledger = AttemptLedger::load(dir)?;
+    let mut ledger = load_guard_ledger(dir)?;
     ledger.record_register_failure(now_unix_secs());
     ledger.save(dir)
 }
 
 fn record_register_success(dir: &Path) -> Result<()> {
-    let mut ledger = AttemptLedger::load(dir)?;
+    let mut ledger = load_guard_ledger(dir)?;
     ledger.record_register_success();
     ledger.save(dir)
+}
+
+fn cmd_approve(dir: &Path, action_name: &str) -> Result<()> {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() {
+        return Err(IMessageError::Auth(
+            "imsg approve requires an interactive terminal; automation cannot mint approval files"
+                .into(),
+        ));
+    }
+    let action = ApprovalAction::parse(action_name)?;
+    write_operator_approval(dir, action, &hardware_serial(dir))?;
+    println!(
+        "wrote single-use {} approval (expires in 10 minutes)",
+        action.as_str()
+    );
+    Ok(())
 }
 
 fn command_needs_state_lock(cmd: &str) -> bool {
@@ -1833,6 +1918,53 @@ fn cmd_verify(
     Ok(())
 }
 
+fn cert_in_renewal_window(dir: &Path) -> bool {
+    let Ok(existing) = std::fs::read(dir.join("ids_cert.der")) else {
+        return false;
+    };
+    let Ok((_nb, na)) = cert_validity_unix(&existing) else {
+        return false;
+    };
+    na <= now_unix_secs().saturating_add(7 * 86_400)
+}
+
+fn cmd_renew_registration(
+    dir: &Path,
+    handle: &str,
+    baa_url: Option<&str>,
+    baa_token: Option<&str>,
+    baa_cmd: Option<&str>,
+    refresh_required: bool,
+) -> Result<()> {
+    if !refresh_required && !cert_in_renewal_window(dir) {
+        return Err(IMessageError::Ids(
+            "auto-renew refused: ids_cert.der is outside the 7-day renewal window and the server did not request a refresh"
+                .into(),
+        ));
+    }
+    perform_ids_register(
+        dir,
+        handle,
+        baa_url,
+        baa_token,
+        baa_cmd,
+        RegisterFlags {
+            force: false,
+            skip_verify: false,
+            operator_force: false,
+            renewal: true,
+        },
+    )
+}
+
+struct RegisterFlags {
+    force: bool,
+    skip_verify: bool,
+    operator_force: bool,
+    renewal: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn cmd_register(
     dir: &Path,
     handle: &str,
@@ -1843,9 +1975,38 @@ fn cmd_register(
     skip_verify: bool,
     operator_force: bool,
 ) -> Result<()> {
+    perform_ids_register(
+        dir,
+        handle,
+        baa_url,
+        baa_token,
+        baa_cmd,
+        RegisterFlags {
+            force,
+            skip_verify,
+            operator_force,
+            renewal: false,
+        },
+    )
+}
+
+fn perform_ids_register(
+    dir: &Path,
+    handle: &str,
+    baa_url: Option<&str>,
+    baa_token: Option<&str>,
+    baa_cmd: Option<&str>,
+    flags: RegisterFlags,
+) -> Result<()> {
+    let RegisterFlags {
+        force,
+        skip_verify,
+        operator_force,
+        renewal,
+    } = flags;
     let ids_cert_path = dir.join("ids_cert.der");
     let ngm_path = dir.join("ngm_identity.json");
-    if ids_cert_path.exists() && ngm_path.exists() && !force {
+    if ids_cert_path.exists() && ngm_path.exists() && !force && !renewal {
         let now_s = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -1952,14 +2113,14 @@ fn cmd_register(
     let resp = match ids_client.register_with_baa(&req, &push.token, baa_signer.as_deref(), true) {
         Ok(resp) => resp,
         Err(e) => {
-            let _ = record_register_failure(dir);
+            record_register_failure(dir)?;
             return Err(e);
         }
     };
     let dict = match resp.as_dictionary() {
         Some(dict) => dict,
         None => {
-            let _ = record_register_failure(dir);
+            record_register_failure(dir)?;
             return Err(IMessageError::Ids(
                 "id-register response is not a dict".into(),
             ));
@@ -1970,7 +2131,7 @@ fn cmd_register(
         .and_then(|v| v.as_signed_integer())
         .unwrap_or(-1);
     if top_status != 0 {
-        let _ = record_register_failure(dir);
+        record_register_failure(dir)?;
         return Err(IMessageError::Ids(format!(
             "id-register top status {top_status}"
         )));
@@ -1986,7 +2147,7 @@ fn cmd_register(
         .and_then(|v| v.as_signed_integer())
         .unwrap_or(-1);
     if svc_status != 0 {
-        let _ = record_register_failure(dir);
+        record_register_failure(dir)?;
         return Err(IMessageError::Ids(format!(
             "id-register service status {svc_status}"
         )));
@@ -2002,7 +2163,7 @@ fn cmd_register(
         .and_then(|v| v.as_signed_integer())
         .unwrap_or(-1);
     if user_status != 0 {
-        let _ = record_register_failure(dir);
+        record_register_failure(dir)?;
         return Err(IMessageError::Ids(format!(
             "id-register user status {user_status}"
         )));
@@ -2014,7 +2175,7 @@ fn cmd_register(
 
     save_bytes_0600(&ids_cert_path, cert_der)?;
     save_bytes_0600(&dir.join("ids_key.der"), auth.reg_key.pkcs1_der())?;
-    let _ = record_register_success(dir);
+    record_register_success(dir)?;
 
     let now_s = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3235,14 +3396,12 @@ fn cmd_listen(dir: &Path, opts: &ListenOptions) -> Result<()> {
                 .unwrap_or(false);
             if due {
                 eprintln!("[ids] scheduled cert renewal due; renewing via RemoteBaaSigner...");
-                match cmd_register(
+                match cmd_renew_registration(
                     dir,
                     &handle,
                     opts.baa_url.as_deref(),
                     opts.baa_token.as_deref(),
                     opts.baa_cmd.as_deref(),
-                    true,
-                    false,
                     false,
                 ) {
                     Ok(()) => {
@@ -3318,15 +3477,13 @@ fn cmd_listen(dir: &Path, opts: &ListenOptions) -> Result<()> {
                 }
                 if need_renew && opts.auto_renew {
                     eprintln!("[ids] server requested registration refresh; renewing...");
-                    match cmd_register(
+                    match cmd_renew_registration(
                         dir,
                         &handle,
                         opts.baa_url.as_deref(),
                         opts.baa_token.as_deref(),
                         opts.baa_cmd.as_deref(),
                         true,
-                        false,
-                        false,
                     ) {
                         Ok(()) => {
                             if let Ok(reloaded) = LocalStore::open(dir) {
@@ -4038,6 +4195,7 @@ fn print_help(dir: &Path) {
         "  login                              GrandSlam + MME login (prompts or reads env vars)"
     );
     eprintln!("  twofa <code>                       Submit 6-digit 2FA code");
+    eprintln!("  approve <action>                   Write a single-use 0600 approval file (interactive TTY only)");
     eprintln!("  auth-cert [--force]                Mint and save an Apple IDS auth cert (authenticateDS)");
     eprintln!(
         "  enroll-push [--force]              Enroll APNs push cert via Albert and fetch token"
@@ -4196,6 +4354,13 @@ fn main() {
             .map(|_| 0)
         }
         "provision" => cmd_provision(&dir).map(|_| 0),
+        "approve" => match args.get(2) {
+            Some(action) => cmd_approve(&dir, action).map(|_| 0),
+            None => Err(IMessageError::Auth(
+                "usage: imsg approve <relogin|register-force|register-slot-override|reseed-ledger>"
+                    .into(),
+            )),
+        },
         "login" => cmd_login(&dir),
         "twofa" => match args.get(2) {
             Some(code) => cmd_twofa(&dir, code).map(|_| 0),
@@ -4976,6 +5141,7 @@ mod tests {
     fn login_refuses_existing_valid_session() {
         let dir = temp_cli_dir("imsg-login-session");
         write_valid_client_session(&dir);
+        AttemptLedger::default().save(&dir).unwrap();
         let err = guard_fresh_login(&dir).unwrap_err().to_string();
         assert!(err.contains("already exists"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -4996,7 +5162,12 @@ mod tests {
     fn register_force_requires_confirmation_env() {
         let dir = temp_cli_dir("imsg-reg-force");
         let err = guard_register_attempt(&dir, true).unwrap_err().to_string();
-        assert!(err.contains("IMSG_CONFIRM_FORCE_REGISTER"), "{err}");
+        assert!(
+            err.contains("approval")
+                || err.contains("force")
+                || err.contains("IMSG_CONFIRM_FORCE_REGISTER"),
+            "{err}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5022,6 +5193,160 @@ mod tests {
         let err = guard_register_attempt(&dir, false).unwrap_err().to_string();
         assert!(err.contains("attempt cap"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_pending_2fa_session(dir: &Path) {
+        let body = serde_json::json!({
+            "login": {
+                "dsid": "123456",
+                "adsid": "adsid",
+                "idms_token": "idms",
+                "pet_token": "pet",
+                "session_key": "AQID",
+                "cookie": "cookie",
+                "service_tokens": {},
+                "needs_2fa": true,
+                "identity_token": "identity"
+            },
+            "cloudkit": null
+        });
+        std::fs::write(dir.join("client.json"), serde_json::to_vec(&body).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn twofa_requires_pending_session_and_login_breaker() {
+        let dir = temp_cli_dir("imsg-twofa-guard");
+        let err = guard_twofa_login(&dir).unwrap_err().to_string();
+        assert!(
+            err.contains("2FA") || err.contains("pending") || err.contains("twofa"),
+            "{err}"
+        );
+
+        write_pending_2fa_session(&dir);
+        AttemptLedger::default().save(&dir).unwrap();
+        guard_twofa_login(&dir).expect("pending 2FA continuation must be allowed");
+
+        let mut cooling = AttemptLedger::default();
+        cooling.record_login_failure(now_unix_secs());
+        cooling.save(&dir).unwrap();
+        let err = guard_twofa_login(&dir).unwrap_err().to_string();
+        assert!(err.contains("wait"), "{err}");
+
+        write_valid_client_session(&dir);
+        AttemptLedger::default().save(&dir).unwrap();
+        let err = guard_twofa_login(&dir).unwrap_err().to_string();
+        assert!(
+            err.contains("already") || err.contains("2FA") || err.contains("pending"),
+            "{err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn initialized_state_fails_closed_when_ledger_is_missing() {
+        let dir = temp_cli_dir("imsg-ledger-fail-closed");
+        write_valid_client_session(&dir);
+        let err = guard_fresh_login(&dir).unwrap_err().to_string();
+        assert!(
+            err.contains("ledger") || err.contains("missing"),
+            "missing ledger after login must refuse: {err}"
+        );
+        let err = guard_register_attempt(&dir, false).unwrap_err().to_string();
+        assert!(
+            err.contains("ledger") || err.contains("missing"),
+            "missing ledger after login must refuse register: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reusable_environment_overrides_are_ignored() {
+        let src = include_str!("imsg.rs");
+        let production = src.split("#[cfg(test)]").next().unwrap();
+        assert!(
+            !production.contains("IMSG_ALLOW_RELOGIN"),
+            "re-login must not be gated by a reusable environment variable"
+        );
+        assert!(
+            !production.contains("IMSG_OVERRIDE_REGISTER_SLOT_CAP"),
+            "slot-cap override must not be gated by a reusable environment variable"
+        );
+        assert!(
+            !production.contains("IMSG_CONFIRM_FORCE_REGISTER"),
+            "register --force must not be gated by a reusable environment variable"
+        );
+
+        let dir = temp_cli_dir("imsg-approval-relogin");
+        write_valid_client_session(&dir);
+        AttemptLedger::default().save(&dir).unwrap();
+        let err = guard_fresh_login(&dir).unwrap_err().to_string();
+        assert!(
+            err.contains("already exists") || err.contains("approval"),
+            "{err}"
+        );
+
+        write_operator_approval(&dir, ApprovalAction::Relogin, "default").unwrap();
+        guard_fresh_login(&dir).expect("single-use relogin approval must be accepted once");
+        let err = guard_fresh_login(&dir).unwrap_err().to_string();
+        assert!(
+            err.contains("already exists") || err.contains("approval"),
+            "consumed approval must not be reusable: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn register_force_requires_single_use_approval_file() {
+        let dir = temp_cli_dir("imsg-reg-force-approval");
+        let err = guard_register_attempt(&dir, true).unwrap_err().to_string();
+        assert!(err.contains("approval") || err.contains("force"), "{err}");
+        write_operator_approval(&dir, ApprovalAction::RegisterForce, "default").unwrap();
+        guard_register_attempt(&dir, true).expect("single-use force approval must be accepted");
+        let err = guard_register_attempt(&dir, true).unwrap_err().to_string();
+        assert!(
+            err.contains("approval") || err.contains("force"),
+            "consumed force approval must not be reusable: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn listen_auto_renew_never_calls_cmd_register_with_force() {
+        let src = include_str!("imsg.rs");
+        let listen = src
+            .split("fn cmd_listen(")
+            .nth(1)
+            .expect("cmd_listen must exist")
+            .split("\nfn ")
+            .next()
+            .unwrap();
+        assert!(
+            !listen.contains("cmd_register("),
+            "listen --auto-renew must use a dedicated renewal path, never cmd_register"
+        );
+        assert!(
+            listen.contains("cmd_auto_renew") || listen.contains("cmd_renew_registration"),
+            "listen --auto-renew must call the dedicated renewal function"
+        );
+        let renew = src
+            .split("fn cmd_renew_registration(")
+            .nth(1)
+            .expect("cmd_renew_registration must exist")
+            .split("\nfn ")
+            .next()
+            .unwrap();
+        assert!(
+            renew.contains("force: false") && renew.contains("renewal: true"),
+            "auto-renew must perform a non-force renewal"
+        );
+        assert!(
+            !renew.contains("force: true") && !renew.contains("operator_force: true"),
+            "auto-renew must never take the force or operator-force path"
+        );
+        assert!(
+            !renew.contains("cmd_register("),
+            "auto-renew must never call cmd_register"
+        );
     }
 
     #[test]

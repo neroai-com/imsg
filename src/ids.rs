@@ -1004,7 +1004,7 @@ enum RemoteBaaTransport {
         args: Vec<String>,
     },
     Http {
-        base_url: String,
+        base_url: url::Url,
         bearer_token: Option<String>,
     },
 }
@@ -1030,7 +1030,7 @@ impl std::fmt::Debug for RemoteBaaSigner {
                 bearer_token,
             } => f
                 .debug_struct("RemoteBaaSigner::Http")
-                .field("base_url", base_url)
+                .field("base_url", &base_url.as_str())
                 .field("has_bearer_token", &bearer_token.is_some())
                 .finish(),
         }
@@ -1064,11 +1064,10 @@ impl RemoteBaaSigner {
     /// `http://` is accepted only for loopback hosts (`127.0.0.1`, `::1`,
     /// `localhost`). Any non-loopback signer must use `https://`.
     pub fn http(base_url: impl Into<String>, bearer_token: Option<String>) -> Result<Self> {
-        let trimmed = base_url.into().trim_end_matches('/').to_owned();
-        validate_baa_http_url(&trimmed)?;
+        let parsed = parse_and_validate_baa_http_url(&base_url.into())?;
         Ok(Self {
             transport: RemoteBaaTransport::Http {
-                base_url: trimmed,
+                base_url: parsed,
                 bearer_token,
             },
         })
@@ -1108,6 +1107,20 @@ impl RemoteBaaSigner {
         }
     }
 
+    fn http_endpoint(&self, suffix: &str) -> Result<String> {
+        match &self.transport {
+            RemoteBaaTransport::Http { base_url, .. } => {
+                let mut endpoint = base_url.clone();
+                let path = endpoint.path().trim_end_matches('/');
+                endpoint.set_path(&format!("{path}/{suffix}"));
+                Ok(endpoint.to_string())
+            }
+            RemoteBaaTransport::Command { .. } => Err(IMessageError::Ids(
+                "BAA HTTP endpoint requested for a command signer".into(),
+            )),
+        }
+    }
+
     fn http_agent() -> ureq::Agent {
         ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(30))
@@ -1117,19 +1130,35 @@ impl RemoteBaaSigner {
     }
 }
 
-/// Reject non-loopback `http://` BAA signer URLs so bearer tokens and signing
-/// requests cannot be sent in cleartext off-host.
-fn validate_baa_http_url(url: &str) -> Result<()> {
-    let (scheme, host) = parse_http_url_scheme_host(url)?;
-    match scheme.as_str() {
-        "https" => Ok(()),
+/// Parse a BAA signer URL once with the same WHATWG parser the HTTP client
+/// uses, then accept `http://` only for loopback hosts.
+fn parse_and_validate_baa_http_url(url: &str) -> Result<url::Url> {
+    let trimmed = url.trim();
+    if trimmed.contains('\\') {
+        return Err(IMessageError::Ids(format!(
+            "BAA signer URL {url:?} contains a backslash; refusing ambiguous authority parsing"
+        )));
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|e| {
+        IMessageError::Ids(format!(
+            "BAA signer URL {url:?} is not a valid http(s) URL: {e}"
+        ))
+    })?;
+    if parsed.host().is_none() {
+        return Err(IMessageError::Ids(format!(
+            "BAA signer URL {url:?} is missing a host"
+        )));
+    }
+    match parsed.scheme() {
+        "https" => Ok(parsed),
         "http" => {
-            if is_loopback_baa_host(&host) {
-                Ok(())
+            if is_loopback_baa_url(&parsed) {
+                Ok(parsed)
             } else {
+                let host = parsed.host_str().unwrap_or("");
                 Err(IMessageError::Ids(format!(
                     "refusing non-loopback BAA signer URL {url:?}: http:// is allowed only for \
-                     127.0.0.1, ::1, or localhost; use https:// for host {host:?}"
+                     loopback IPs or localhost; use https:// for host {host:?}"
                 )))
             }
         }
@@ -1139,62 +1168,13 @@ fn validate_baa_http_url(url: &str) -> Result<()> {
     }
 }
 
-fn is_loopback_baa_host(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
-}
-
-fn parse_http_url_scheme_host(url: &str) -> Result<(String, String)> {
-    let trimmed = url.trim();
-    let Some((scheme, rest)) = trimmed.split_once("://") else {
-        return Err(IMessageError::Ids(format!(
-            "BAA signer URL {url:?} is missing a scheme (expected http:// or https://)"
-        )));
-    };
-    if scheme.is_empty() || rest.is_empty() {
-        return Err(IMessageError::Ids(format!(
-            "BAA signer URL {url:?} is missing a scheme or host"
-        )));
+fn is_loopback_baa_url(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        None => false,
     }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() {
-        return Err(IMessageError::Ids(format!(
-            "BAA signer URL {url:?} is missing a host"
-        )));
-    }
-    // Host is the substring after the last '@' so userinfo cannot spoof loopback.
-    let hostport = authority
-        .rsplit_once('@')
-        .map(|(_, hp)| hp)
-        .unwrap_or(authority);
-    let host = if let Some(stripped) = hostport.strip_prefix('[') {
-        let Some((inside, after)) = stripped.split_once(']') else {
-            return Err(IMessageError::Ids(format!(
-                "BAA signer URL {url:?} has an unterminated IPv6 host"
-            )));
-        };
-        if !after.is_empty() && !after.starts_with(':') {
-            return Err(IMessageError::Ids(format!(
-                "BAA signer URL {url:?} has trailing data after the IPv6 host"
-            )));
-        }
-        inside.to_string()
-    } else if hostport.matches(':').count() > 1 {
-        return Err(IMessageError::Ids(format!(
-            "BAA signer URL {url:?} has an IPv6 host that must be bracketed"
-        )));
-    } else {
-        hostport
-            .rsplit_once(':')
-            .map(|(h, _)| h)
-            .unwrap_or(hostport)
-            .to_string()
-    };
-    if host.is_empty() {
-        return Err(IMessageError::Ids(format!(
-            "BAA signer URL {url:?} is missing a host"
-        )));
-    }
-    Ok((scheme.to_ascii_lowercase(), host))
 }
 
 impl BaaSigner for RemoteBaaSigner {
@@ -1216,12 +1196,10 @@ impl BaaSigner for RemoteBaaSigner {
                 }
                 out.stdout
             }
-            RemoteBaaTransport::Http {
-                base_url,
-                bearer_token,
-            } => {
+            RemoteBaaTransport::Http { bearer_token, .. } => {
                 let agent = Self::http_agent();
-                let mut req = agent.get(&format!("{base_url}/certs"));
+                let endpoint = self.http_endpoint("certs")?;
+                let mut req = agent.get(&endpoint);
                 if let Some(tok) = bearer_token {
                     req = req.set("Authorization", &format!("Bearer {tok}"));
                 }
@@ -1277,13 +1255,11 @@ impl BaaSigner for RemoteBaaSigner {
                 }
                 out.stdout
             }
-            RemoteBaaTransport::Http {
-                base_url,
-                bearer_token,
-            } => {
+            RemoteBaaTransport::Http { bearer_token, .. } => {
                 let agent = Self::http_agent();
+                let endpoint = self.http_endpoint("sign")?;
                 let mut req = agent
-                    .post(&format!("{base_url}/sign"))
+                    .post(&endpoint)
                     .set("Content-Type", "application/json");
                 if let Some(tok) = bearer_token {
                     req = req.set("Authorization", &format!("Bearer {tok}"));
@@ -2907,7 +2883,13 @@ mod tests {
             });
             match signer.transport {
                 RemoteBaaTransport::Http { base_url, .. } => {
-                    assert_eq!(base_url, url.trim_end_matches('/'));
+                    let expected = url::Url::parse(url).unwrap();
+                    assert_eq!(base_url.scheme(), expected.scheme());
+                    assert_eq!(base_url.host_str(), expected.host_str());
+                    assert_eq!(
+                        base_url.path().trim_end_matches('/'),
+                        expected.path().trim_end_matches('/')
+                    );
                 }
                 _ => panic!("expected HTTP transport for {url}"),
             }
@@ -2923,6 +2905,54 @@ mod tests {
                 msg.contains("http://") && msg.contains("https://"),
                 "unexpected error for {url}: {msg}"
             );
+        }
+    }
+
+    #[test]
+    fn remote_baa_signer_http_rejects_parser_confusion_and_non_loopback_lookalikes() {
+        for url in [
+            r"http://evil.example\@127.0.0.1/",
+            r"http://evil.example\@localhost/",
+            "http://127.0.0.1@evil/",
+            "http://127.0.0.1.evil.com/",
+            "http://localhost./",
+            "http://[::ffff:127.0.0.1]/",
+            "http://127.example.com/",
+        ] {
+            let err = RemoteBaaSigner::http(url, Some("tok".into())).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                !msg.is_empty(),
+                "expected {url} to be rejected, got empty error"
+            );
+        }
+        RemoteBaaSigner::http("HTTP://127.0.0.1/", None)
+            .expect("uppercase HTTP scheme on loopback must be accepted");
+        RemoteBaaSigner::http("http://127.0.0.2:8787/", None)
+            .expect("parsed IPv4 loopback must be accepted");
+    }
+
+    #[test]
+    fn remote_baa_signer_http_request_url_uses_the_validated_parse() {
+        let signer = RemoteBaaSigner::http("HTTP://127.0.0.1:8787/signer/", None).unwrap();
+        match signer.transport {
+            RemoteBaaTransport::Http { ref base_url, .. } => {
+                assert_eq!(base_url.scheme(), "http");
+                assert_eq!(base_url.host_str(), Some("127.0.0.1"));
+                let certs = signer.http_endpoint("certs").unwrap();
+                let sign = signer.http_endpoint("sign").unwrap();
+                assert_eq!(
+                    url::Url::parse(&certs).unwrap().host_str(),
+                    Some("127.0.0.1")
+                );
+                assert_eq!(
+                    url::Url::parse(&sign).unwrap().host_str(),
+                    Some("127.0.0.1")
+                );
+                assert!(certs.ends_with("/certs"), "{certs}");
+                assert!(sign.ends_with("/sign"), "{sign}");
+            }
+            _ => panic!("expected HTTP transport"),
         }
     }
 

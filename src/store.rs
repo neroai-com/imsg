@@ -764,13 +764,28 @@ pub const REGISTER_SERIAL_ATTEMPT_CAP: usize = 8;
 impl AttemptLedger {
     const FILENAME: &'static str = "attempt_ledger.json";
 
-    /// Load the ledger from `dir`, or return an empty ledger if none exists.
+    /// Load the ledger from `dir`.
+    ///
+    /// A missing file is treated as an empty ledger only when the state
+    /// directory has never been initialized (`client.json` and `ids_cert.der`
+    /// are both absent). After initialization, a missing or corrupt ledger
+    /// fails closed so deleting the file cannot reset the circuit breakers.
     pub fn load(dir: impl AsRef<Path>) -> Result<Self> {
-        let path = dir.as_ref().join(Self::FILENAME);
+        let dir = dir.as_ref();
+        let path = dir.join(Self::FILENAME);
         match std::fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .map_err(|e| IMessageError::Storage(format!("attempt ledger decode: {e}"))),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if state_dir_initialized(dir) {
+                    Err(IMessageError::Storage(
+                        "attempt ledger missing in an initialized state directory; refusing login/register until an operator re-seeds it"
+                            .into(),
+                    ))
+                } else {
+                    Ok(Self::default())
+                }
+            }
             Err(e) => Err(IMessageError::Storage(format!("attempt ledger read: {e}"))),
         }
     }
@@ -847,7 +862,7 @@ impl AttemptLedger {
             return Err(IMessageError::Ids(format!(
                 "registration attempt cap reached for serial {key} ({count} >= {REGISTER_SERIAL_ATTEMPT_CAP}); \
                  refusing to protect Apple's ~10 registrations per serial \
-                 (set IMSG_OVERRIDE_REGISTER_SLOT_CAP=1 to override)"
+                 (write a single-use operator approval file to override)"
             )));
         }
         Ok(())
@@ -877,6 +892,177 @@ impl AttemptLedger {
     pub fn record_register_success(&mut self) {
         self.register.consecutive_failures = 0;
     }
+}
+
+/// True when this state directory already holds a login session or IDS cert.
+pub fn state_dir_initialized(dir: &Path) -> bool {
+    dir.join("client.json").exists() || dir.join("ids_cert.der").exists()
+}
+
+/// Single-use operator approval actions for circuit-breaker overrides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApprovalAction {
+    Relogin,
+    RegisterForce,
+    RegisterSlotOverride,
+    ReseedLedger,
+}
+
+impl ApprovalAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Relogin => "relogin",
+            Self::RegisterForce => "register-force",
+            Self::RegisterSlotOverride => "register-slot-override",
+            Self::ReseedLedger => "reseed-ledger",
+        }
+    }
+
+    pub fn parse(name: &str) -> Result<Self> {
+        match name {
+            "relogin" => Ok(Self::Relogin),
+            "register-force" => Ok(Self::RegisterForce),
+            "register-slot-override" => Ok(Self::RegisterSlotOverride),
+            "reseed-ledger" => Ok(Self::ReseedLedger),
+            other => Err(IMessageError::Auth(format!(
+                "unknown approval action {other:?}; expected relogin, register-force, register-slot-override, or reseed-ledger"
+            ))),
+        }
+    }
+
+    fn filename(self) -> String {
+        format!("approval-{}.json", self.as_str())
+    }
+}
+
+/// Approval files expire 10 minutes after they are written.
+pub const APPROVAL_TTL_SECS: u64 = 600;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ApprovalRecord {
+    action: String,
+    serial: String,
+    expires_at_s: u64,
+}
+
+/// Write a `0600` single-use approval file into `dir`.
+pub fn write_operator_approval(dir: &Path, action: ApprovalAction, serial: &str) -> Result<()> {
+    ensure_dir_0700(dir)?;
+    let now = unix_now_secs();
+    let record = ApprovalRecord {
+        action: action.as_str().to_string(),
+        serial: normalize_serial(serial),
+        expires_at_s: now.saturating_add(APPROVAL_TTL_SECS),
+    };
+    let bytes = serde_json::to_vec_pretty(&record)
+        .map_err(|e| IMessageError::Storage(format!("approval encode: {e}")))?;
+    save_bytes_0600(&dir.join(action.filename()), &bytes)
+}
+
+/// Consume a matching approval file. The file is renamed then unlinked before
+/// the caller proceeds, so a crash cannot reuse it.
+pub fn consume_operator_approval(dir: &Path, action: ApprovalAction, serial: &str) -> Result<()> {
+    let path = dir.join(action.filename());
+    let consumed = dir.join(format!(
+        ".{}.consumed.{}",
+        action.filename(),
+        std::process::id()
+    ));
+    std::fs::rename(&path, &consumed).map_err(|e| {
+        IMessageError::Auth(format!(
+            "missing or unreadable single-use approval file {}: {e}",
+            path.display()
+        ))
+    })?;
+    let result = validate_consumed_approval(&consumed, action, serial);
+    let _ = std::fs::remove_file(&consumed);
+    result
+}
+
+fn validate_consumed_approval(path: &Path, action: ApprovalAction, serial: &str) -> Result<()> {
+    let bytes = read_approval_nofollow(path)?;
+    let record: ApprovalRecord = serde_json::from_slice(&bytes).map_err(|e| {
+        IMessageError::Auth(format!("approval file {} is corrupt: {e}", path.display()))
+    })?;
+    if record.action != action.as_str() {
+        return Err(IMessageError::Auth(format!(
+            "approval file action {:?} does not match {}",
+            record.action,
+            action.as_str()
+        )));
+    }
+    if record.serial != normalize_serial(serial) {
+        return Err(IMessageError::Auth(
+            "approval file serial does not match this device".into(),
+        ));
+    }
+    if unix_now_secs() > record.expires_at_s {
+        return Err(IMessageError::Auth(
+            "approval file has expired; create a new one with `imsg approve`".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn normalize_serial(serial: &str) -> String {
+    let trimmed = serial.trim();
+    if trimmed.is_empty() {
+        "default".into()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn read_approval_nofollow(path: &Path) -> Result<Vec<u8>> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path).map_err(|e| {
+        IMessageError::Auth(format!(
+            "missing or unreadable single-use approval file {}: {e}",
+            path.display()
+        ))
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| IMessageError::Storage(format!("stat approval {}: {e}", path.display())))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(IMessageError::Auth(format!(
+                "approval file {} must be 0600 (got {:o})",
+                path.display(),
+                meta.permissions().mode() & 0o777
+            )));
+        }
+        // getuid() takes no pointers and cannot fail.
+        if meta.uid() != unsafe { libc::getuid() } {
+            return Err(IMessageError::Auth(format!(
+                "approval file {} is not owned by the current user",
+                path.display()
+            )));
+        }
+    }
+    let mut bytes = Vec::new();
+    use std::io::Read;
+    (&file)
+        .take(4096)
+        .read_to_end(&mut bytes)
+        .map_err(|e| IMessageError::Storage(format!("read approval {}: {e}", path.display())))?;
+    Ok(bytes)
 }
 
 fn write_atomic_0600(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -1125,6 +1311,73 @@ mod tests {
         assert!(capped.check_register_slot_cap("C02TEST", true).is_ok());
         assert!(capped.check_register_slot_cap("other", false).is_ok());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn operator_approval_is_single_use_and_expires() {
+        let dir = temp_state_dir("imsg-approval-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        write_operator_approval(&dir, ApprovalAction::Relogin, "default").unwrap();
+        consume_operator_approval(&dir, ApprovalAction::Relogin, "default").unwrap();
+        assert!(consume_operator_approval(&dir, ApprovalAction::Relogin, "default").is_err());
+        assert!(
+            !dir.join("approval-relogin.json").exists(),
+            "consumed approval file must be gone"
+        );
+
+        write_operator_approval(&dir, ApprovalAction::RegisterForce, "default").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                dir.join("approval-register-force.json"),
+                std::fs::Permissions::from_mode(0o644),
+            )
+            .unwrap();
+        }
+        assert!(
+            consume_operator_approval(&dir, ApprovalAction::RegisterForce, "default").is_err(),
+            "group/other-readable approval files must be refused"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_ledger_is_empty_only_before_state_is_initialized() {
+        let dir = temp_state_dir("imsg-ledger-missing");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let fresh =
+            AttemptLedger::load(&dir).expect("uninitialized dir may start with an empty ledger");
+        assert_eq!(fresh, AttemptLedger::default());
+
+        std::fs::write(dir.join("client.json"), b"{}").unwrap();
+        let err = AttemptLedger::load(&dir).unwrap_err().to_string();
+        assert!(
+            err.contains("missing") || err.contains("ledger"),
+            "initialized state dir must fail closed on a missing ledger: {err}"
+        );
+
+        let _ = std::fs::remove_file(dir.join("client.json"));
+        std::fs::write(dir.join("ids_cert.der"), b"cert").unwrap();
+        let err = AttemptLedger::load(&dir).unwrap_err().to_string();
+        assert!(
+            err.contains("missing") || err.contains("ledger"),
+            "ids_cert.der without a ledger must fail closed: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_ledger_fails_closed() {
+        let dir = temp_state_dir("imsg-ledger-corrupt");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("attempt_ledger.json"), b"{not-json").unwrap();
+        assert!(AttemptLedger::load(&dir).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
