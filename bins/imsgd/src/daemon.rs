@@ -1666,7 +1666,7 @@ mod tests {
     fn assert_grant_unconsumed_and_unsent(state: &Path, daemon: &Daemon) {
         let path = state.join("imsgd-send-grant.json");
         assert!(
-            path.exists() || std::fs::symlink_metadata(&path).is_ok(),
+            std::fs::symlink_metadata(&path).is_ok(),
             "refused grant must remain unconsumed"
         );
         assert!(

@@ -921,7 +921,7 @@ mod tests {
         assert!(!path_is_under_tmp(&shared_test_root()));
 
         for root in ["/var/tmp", "/dev/shm"] {
-            if !Path::new(root).is_dir() {
+            if !path_is_existing_dir_nofollow_final(Path::new(root)) {
                 continue;
             }
             let dir = PathBuf::from(root).join(unique_scratch_name("imsgd-tmp-detect"));
@@ -1165,6 +1165,7 @@ mod tests {
         symlink("/private/tmp", &tmp_link).unwrap();
         symlink("/private/var/tmp", &var_link).unwrap();
         for (link, target) in [(&tmp_link, "/private/tmp"), (&var_link, "/private/var/tmp")] {
+            let before = snapshot_symlink_target(Path::new(target));
             assert_production_checks_refuse(link);
             let grant = refuse_grant_dir(link).unwrap_err();
             assert_eq!(grant.body.code, "IMSG_INVALID_ARGUMENT");
@@ -1200,22 +1201,7 @@ mod tests {
                 link.display(),
                 runtime.body.message
             );
-            let meta = std::fs::symlink_metadata(link).unwrap();
-            assert!(
-                meta.file_type().is_symlink(),
-                "{} must remain a symlink",
-                link.display()
-            );
-            assert!(
-                !link.is_dir(),
-                "{} must not become a directory",
-                link.display()
-            );
-            assert!(
-                !Path::new(target).join("imsg-should-not-exist").exists(),
-                "refusal must not create {}",
-                target
-            );
+            assert_symlink_refusal_created_nothing(link, Path::new(target), &before);
         }
     }
 
@@ -1239,11 +1225,91 @@ mod tests {
         }
     }
 
+    fn path_is_existing_dir_nofollow_final(path: &Path) -> bool {
+        std::fs::symlink_metadata(path)
+            .map(|meta| meta.is_dir())
+            .unwrap_or(false)
+    }
+
+    struct TargetSnapshot {
+        listing: Option<Vec<std::ffi::OsString>>,
+        children: [bool; 3],
+    }
+
+    const REFUSAL_CHILD_NAMES: [&str; 3] = ["run", "imsgd-send-grant.json", ".imsg.lock"];
+
+    fn snapshot_symlink_target(target: &Path) -> TargetSnapshot {
+        let listing = if path_is_existing_dir_nofollow_final(target) {
+            let mut names: Vec<_> = std::fs::read_dir(target)
+                .unwrap_or_else(|err| panic!("list {}: {err}", target.display()))
+                .flatten()
+                .map(|entry| entry.file_name())
+                .collect();
+            names.sort();
+            Some(names)
+        } else {
+            None
+        };
+        let mut children = [false; 3];
+        for (idx, name) in REFUSAL_CHILD_NAMES.iter().enumerate() {
+            children[idx] = std::fs::symlink_metadata(target.join(name)).is_ok();
+        }
+        TargetSnapshot { listing, children }
+    }
+
+    fn assert_symlink_refusal_created_nothing(link: &Path, target: &Path, before: &TargetSnapshot) {
+        let meta = std::fs::symlink_metadata(link).unwrap_or_else(|err| {
+            panic!("{} must remain a symlink: {err}", link.display());
+        });
+        assert!(
+            meta.file_type().is_symlink(),
+            "{} must remain a symlink",
+            link.display()
+        );
+        for (idx, name) in REFUSAL_CHILD_NAMES.iter().enumerate() {
+            let child = target.join(name);
+            match std::fs::symlink_metadata(&child) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    assert!(!before.children[idx], "refusal removed {}", child.display());
+                }
+                Ok(_) => {
+                    assert!(
+                        before.children[idx],
+                        "refusal must not create {}",
+                        child.display()
+                    );
+                }
+                Err(err) => panic!("stat {}: {err}", child.display()),
+            }
+        }
+        if let Some(before_listing) = &before.listing {
+            let mut after: Vec<_> = std::fs::read_dir(target)
+                .unwrap_or_else(|err| panic!("list {}: {err}", target.display()))
+                .flatten()
+                .map(|entry| entry.file_name())
+                .collect();
+            after.sort();
+            assert_eq!(
+                &after,
+                before_listing,
+                "refusal must not change listing of {}",
+                target.display()
+            );
+        }
+    }
+
     struct TestCleanup(Vec<PathBuf>);
 
     impl Drop for TestCleanup {
         fn drop(&mut self) {
             for path in &self.0 {
+                let is_symlink = std::fs::symlink_metadata(path)
+                    .map(|meta| meta.file_type().is_symlink())
+                    .unwrap_or(false);
+                if is_symlink {
+                    let _ = std::fs::remove_file(path);
+                    continue;
+                }
                 let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
                 let _ = std::fs::remove_file(path);
                 let _ = std::fs::remove_dir_all(path);
@@ -1370,7 +1436,7 @@ mod tests {
             .ok()
             .filter(|meta| meta.is_dir() && !meta.file_type().is_symlink())
             .is_some_and(|meta| meta.permissions().mode() & 0o777 == 0o700);
-        if !path.exists() || grant_ready {
+        if std::fs::symlink_metadata(path).is_err() || grant_ready {
             assert_os_purged_refusal(&grant, path);
         }
     }
@@ -1390,10 +1456,10 @@ mod tests {
                 "{}",
                 path.display()
             );
-            let created_before = path.exists();
+            let created_before = std::fs::symlink_metadata(path).is_ok();
             assert_os_purged_production_checks(path);
             assert_eq!(
-                path.exists(),
+                std::fs::symlink_metadata(path).is_ok(),
                 created_before,
                 "refusal must not create {}",
                 path.display()
@@ -1418,19 +1484,10 @@ mod tests {
             (&folders_link, "/var/folders"),
             (&private_link, "/private/var/folders"),
         ] {
+            let before = snapshot_symlink_target(Path::new(target));
             assert!(path_is_os_purged_temp(link), "{}", link.display());
             assert_os_purged_production_checks(link);
-            let meta = std::fs::symlink_metadata(link).unwrap();
-            assert!(meta.file_type().is_symlink(), "{}", link.display());
-            assert!(
-                !link.is_dir(),
-                "{} must not become a directory",
-                link.display()
-            );
-            assert!(
-                !Path::new(target).join("imsg-should-not-exist").exists(),
-                "refusal must not create under {target}"
-            );
+            assert_symlink_refusal_created_nothing(link, Path::new(target), &before);
         }
     }
 
@@ -1482,7 +1539,10 @@ mod tests {
         let _clear = ClearOverride;
         assert!(path_is_os_purged_temp(&state));
         assert_os_purged_production_checks(&state);
-        assert!(state.is_dir(), "refusal must not remove the existing dir");
+        assert!(
+            path_is_existing_dir_nofollow_final(&state),
+            "refusal must not remove the existing dir"
+        );
         assert_eq!(std::env::var_os("TMPDIR"), before);
     }
 
@@ -1490,7 +1550,7 @@ mod tests {
     #[test]
     fn macos_var_folders_canonicalizes_and_is_refused() {
         for raw in ["/var/folders", "/private/var/folders"] {
-            if !Path::new(raw).exists() {
+            if std::fs::symlink_metadata(raw).is_err() {
                 continue;
             }
             let canon = Path::new(raw).canonicalize().expect("canonicalize folders");
