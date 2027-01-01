@@ -17,3 +17,7 @@ pub mod tty;
 pub use backend::RenewalRegistrar;
 pub use daemon::{rpc_call, write_send_grant_file, Daemon, DaemonConfig};
 pub use error::{DaemonError, ErrorBody};
+
+#[cfg(test)]
+#[path = "../../../src/test_support.rs"]
+mod test_support;

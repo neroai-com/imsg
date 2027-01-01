@@ -790,7 +790,7 @@ mod tests {
         let prekey_before = id.build_prekey_data().unwrap();
         assert_eq!(prekey_before.len(), PREKEY_DATA_LEN);
 
-        let dir = crate::test_scratch_dir("imsg-ngm-test");
+        let dir = crate::test_support::test_scratch_dir("imsg-ngm-test");
         let path = dir.join("ngm_identity.json");
         id.save_json(&path).unwrap();
 

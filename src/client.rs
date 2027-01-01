@@ -497,7 +497,7 @@ mod tests {
 
     #[test]
     fn state_roundtrip_preserves_sessions() {
-        let dir = crate::test_scratch_dir("imsg-client-state-test");
+        let dir = crate::test_support::test_scratch_dir("imsg-client-state-test");
         let path = dir.join("state.json");
         let mut client = Client::new();
         client.login = Some(LoginSession {
@@ -563,7 +563,7 @@ mod tests {
         assert!(c.cloudkit_keychain_client().is_err());
         assert!(c.get_handles().is_err());
 
-        let dir = crate::test_scratch_dir("imsg-client-store");
+        let dir = crate::test_support::test_scratch_dir("imsg-client-store");
         let mut store = c.open_store(&dir).unwrap();
         store.set_sync_token("z", b"tok");
         store.save().unwrap();

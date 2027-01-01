@@ -6,7 +6,6 @@ use imsgd::redact::secret_keys_in;
 use serde_json::{json, Value};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 struct TempState(PathBuf);
 
@@ -35,24 +34,11 @@ impl Drop for TempState {
     }
 }
 
+#[path = "../../../src/test_support.rs"]
+mod test_support;
+
 fn temp_state() -> TempState {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let root = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".into()))
-        .join(".cache")
-        .join("imsgd-tests");
-    if let Some(parent) = root.parent() {
-        std::fs::create_dir_all(parent).unwrap();
-    }
-    match std::fs::create_dir(&root) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(err) => panic!("create shared test root {}: {err}", root.display()),
-    }
-    let dir = root.join(format!("imsg-mcp-test-{nanos}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = test_support::test_scratch_dir("imsg-mcp-test");
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     let ledger = dir.join("attempt_ledger.json");
     std::fs::write(&ledger, b"{}").unwrap();

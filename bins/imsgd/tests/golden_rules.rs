@@ -6,20 +6,14 @@ use imsgd::redact::secret_keys_in;
 use serde_json::{json, Value};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
+
+#[path = "../../../src/test_support.rs"]
+mod test_support;
 
 fn test_state_root() -> PathBuf {
-    let root = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".into()))
-        .join(".cache")
-        .join("imsgd-tests");
-    if let Some(parent) = root.parent() {
-        std::fs::create_dir_all(parent).unwrap();
-    }
-    match std::fs::create_dir(&root) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(err) => panic!("create shared test root {}: {err}", root.display()),
-    }
+    let root = test_support::shared_test_root();
+    test_support::ensure_shared_test_root(&root);
     root
 }
 
@@ -57,12 +51,8 @@ impl Drop for TempState {
 }
 
 fn temp_state() -> TempState {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = test_state_root().join(format!("imsgd-test-{nanos}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = test_state_root().join(test_support::unique_scratch_name("imsgd-test"));
+    std::fs::create_dir(&dir).unwrap();
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     TempState(dir)
 }

@@ -2972,7 +2972,7 @@ mod tests {
             reg_key,
             auth_cert_der: vec![0x30, 0x82, 0x00, 0x10, 0xAA, 0xBB, 0xCC, 0xDD],
         };
-        let dir = crate::test_scratch_dir("imsg-ids-auth");
+        let dir = crate::test_support::test_scratch_dir("imsg-ids-auth");
         let path = dir.join("ids_auth.json");
         mat.save_json(&path).unwrap();
         #[cfg(unix)]

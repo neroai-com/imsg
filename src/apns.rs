@@ -3459,7 +3459,7 @@ mod tests {
         let payload = build_ft_rsa_signing_payload(&sig.nonce, "id-get-handles", "", b"body", &push.token);
         assert!(key.verify_pkcs1_sha1(&payload, &sig.signature[2..]));
 
-        let dir = crate::test_scratch_dir("imsg-push-id");
+        let dir = crate::test_support::test_scratch_dir("imsg-push-id");
         let path = dir.join("push_identity.json");
         push.save_json(&path).unwrap();
         #[cfg(unix)]
