@@ -1033,9 +1033,20 @@ struct ApprovalRecord {
 ///
 /// Refuses unless stdin is a terminal, so piped or scripted input cannot mint
 /// an approval. Operators create approvals with interactive `imsg approve`.
+/// A pseudo-terminal counts as a terminal; that is the expected limit of a TTY check.
 pub fn write_operator_approval(dir: &Path, action: ApprovalAction, serial: &str) -> Result<()> {
     use std::io::IsTerminal;
-    if !std::io::stdin().is_terminal() {
+    write_operator_approval_with_terminal(dir, action, serial, || std::io::stdin().is_terminal())
+}
+
+/// Inner approval writer. `is_terminal` is injected so tests can cover both branches.
+pub fn write_operator_approval_with_terminal(
+    dir: &Path,
+    action: ApprovalAction,
+    serial: &str,
+    is_terminal: impl Fn() -> bool,
+) -> Result<()> {
+    if !is_terminal() {
         return Err(IMessageError::Auth(
             "approval files require an interactive terminal; piped or scripted input cannot mint them. Run `imsg approve` on a terminal"
                 .into(),
@@ -1657,21 +1668,25 @@ mod tests {
 
     #[test]
     fn approval_write_requires_a_terminal() {
-        use std::io::IsTerminal;
         let dir = temp_state_dir("imsg-approval-tty");
         let _ = std::fs::remove_dir_all(&dir);
-        if std::io::stdin().is_terminal() {
-            // This assertion is about non-terminal stdin. A terminal test runner
-            // is outside the piped-input case.
-            return;
-        }
-        let err = write_operator_approval(&dir, ApprovalAction::Relogin, "default")
+        let err =
+            write_operator_approval_with_terminal(&dir, ApprovalAction::Relogin, "default", || {
+                false
+            })
             .unwrap_err()
             .to_string();
         assert!(err.contains("imsg approve"), "{err}");
         assert!(
             !dir.join("approval-relogin.json").exists(),
             "non-terminal stdin must not mint an approval file"
+        );
+
+        write_operator_approval_with_terminal(&dir, ApprovalAction::Relogin, "default", || true)
+            .expect("terminal stdin must be allowed to mint an approval");
+        assert!(
+            dir.join("approval-relogin.json").exists(),
+            "terminal branch must write the approval file"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
