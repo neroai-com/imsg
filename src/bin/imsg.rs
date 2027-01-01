@@ -18,9 +18,7 @@
 //! Never commit the state directory; it holds live tokens and cryptographic keys.
 
 use imsg::adi_provision::{provision_direct, DeviceHeaders};
-use imsg::anisette::{
-    AnisetteConfig, AnisetteProvider, DirectAnisette, MacAnisetteProvider,
-};
+use imsg::anisette::{AnisetteConfig, AnisetteProvider, DirectAnisette, MacAnisetteProvider};
 use imsg::apns::{obtain_push_identity, CourierLifecycle, PushIdentity, RsaPrivateKey};
 use imsg::client::{AuthOutcome, Client};
 use imsg::cloudkit::CloudKitClient;
@@ -35,7 +33,10 @@ use imsg::messages::{
 };
 use imsg::nac::{NacProvider, PureRustNacProvider};
 use imsg::ngm::NgmIdentity;
-use imsg::store::{LocalStore, StoredMessage};
+use imsg::store::{
+    consume_operator_approval, read_private_nofollow, unix_nofollow_flag, write_operator_approval,
+    ApprovalAction, AttemptLedger, LocalStore, StateDirLock, StoredMessage,
+};
 use imsg::{ckks, kt, msgtext, pcs, pcs_zone, recover, statuskit};
 use rand::RngCore;
 use serde_json::json;
@@ -106,7 +107,10 @@ fn normalize_handle(raw: &str) -> String {
     if s.contains('@') {
         return format!("mailto:{s}");
     }
-    if s.starts_with('+') || s.chars().all(|c| c.is_ascii_digit() || matches!(c, '-' | ' ' | '(' | ')')) {
+    if s.starts_with('+')
+        || s.chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '-' | ' ' | '(' | ')'))
+    {
         let cleaned: String = s
             .chars()
             .filter(|c| c.is_ascii_digit() || *c == '+')
@@ -155,9 +159,7 @@ fn resolve_email(dir: &Path) -> Result<String> {
 fn prompt_line(label: &str) -> Result<String> {
     use std::io::Write as _;
     print!("{label}");
-    std::io::stdout()
-        .flush()
-        .map_err(IMessageError::Io)?;
+    std::io::stdout().flush().map_err(IMessageError::Io)?;
     let mut buf = String::new();
     let n = std::io::stdin()
         .read_line(&mut buf)
@@ -171,9 +173,7 @@ fn prompt_line(label: &str) -> Result<String> {
 fn prompt_password(label: &str) -> Result<String> {
     use std::io::Write as _;
     print!("{label}");
-    std::io::stdout()
-        .flush()
-        .map_err(IMessageError::Io)?;
+    std::io::stdout().flush().map_err(IMessageError::Io)?;
     #[cfg(unix)]
     struct EchoGuard(bool);
     #[cfg(unix)]
@@ -232,7 +232,11 @@ fn load_json(p: &Path) -> Result<serde_json::Value> {
 fn save_json_0600(p: &Path, v: &serde_json::Value) -> Result<()> {
     let mut suffix = [0u8; 6];
     rand::rngs::OsRng.fill_bytes(&mut suffix);
-    let tmp = p.with_extension(format!("tmp-{}-{}", std::process::id(), hex::encode(suffix)));
+    let tmp = p.with_extension(format!(
+        "tmp-{}-{}",
+        std::process::id(),
+        hex::encode(suffix)
+    ));
     let body = serde_json::to_string_pretty(v)
         .map_err(|e| IMessageError::Storage(format!("encode {}: {e}", p.display())))?;
     #[cfg(unix)]
@@ -312,7 +316,10 @@ fn anisette(dir: &Path, adi_identifier: &str) -> Result<Box<dyn AnisetteProvider
         serial_number: String::new(),
         timezone: "UTC".into(),
         locale: "en_US".into(),
-        client_info: dh["server_friendly_description"].as_str().unwrap_or("").into(),
+        client_info: dh["server_friendly_description"]
+            .as_str()
+            .unwrap_or("")
+            .into(),
     };
     let state_path = dir.join("direct-state.json");
     let provider = DirectAnisette::load_state(&state_path, config)?.ok_or_else(|| {
@@ -400,26 +407,25 @@ impl Msg {
                 }
             }
             "guid" => self.guid = unproto_string(data),
-            "time"
-                if !data.is_empty() && data[0] == 0x18 => {
-                    let mut v: u64 = 0;
-                    let mut sh = 0u32;
-                    let mut valid = true;
-                    for &b in &data[1..] {
-                        if sh >= 64 {
-                            valid = false;
-                            break;
-                        }
-                        v |= ((b & 0x7f) as u64) << sh;
-                        sh += 7;
-                        if b & 0x80 == 0 {
-                            break;
-                        }
+            "time" if !data.is_empty() && data[0] == 0x18 => {
+                let mut v: u64 = 0;
+                let mut sh = 0u32;
+                let mut valid = true;
+                for &b in &data[1..] {
+                    if sh >= 64 {
+                        valid = false;
+                        break;
                     }
-                    if valid {
-                        self.time_ns = Some(v);
+                    v |= ((b & 0x7f) as u64) << sh;
+                    sh += 7;
+                    if b & 0x80 == 0 {
+                        break;
                     }
                 }
+                if valid {
+                    self.time_ns = Some(v);
+                }
+            }
             _ => {}
         }
     }
@@ -454,10 +460,7 @@ impl Msg {
 
     fn to_stored(&self) -> StoredMessage {
         StoredMessage {
-            guid: self
-                .guid
-                .clone()
-                .unwrap_or_else(|| self.record.clone()),
+            guid: self.guid.clone().unwrap_or_else(|| self.record.clone()),
             chat_id: self
                 .chat
                 .clone()
@@ -630,15 +633,23 @@ fn cmd_provision(dir: &Path) -> Result<()> {
         serial_number: String::new(),
         timezone: "UTC".into(),
         locale: "en_US".into(),
-        client_info: dh["server_friendly_description"].as_str().unwrap_or("").into(),
+        client_info: dh["server_friendly_description"]
+            .as_str()
+            .unwrap_or("")
+            .into(),
     };
     let provider = DirectAnisette::new(config, provisioned);
     provider.save_state(&state_path)?;
-    println!("provisioned direct ClearADI state: {}", state_path.display());
+    println!(
+        "provisioned direct ClearADI state: {}",
+        state_path.display()
+    );
     Ok(())
 }
 
 fn cmd_login(dir: &Path) -> Result<i32> {
+    refuse_retired_override_env()?;
+    guard_fresh_login(dir)?;
     let email = match resolve_email(dir) {
         Ok(e) => e,
         Err(_) => prompt_line("Apple ID email: ")?,
@@ -650,26 +661,42 @@ fn cmd_login(dir: &Path) -> Result<i32> {
     let (headers, adi_identifier) = device_identity(dir)?;
     let mut ani = anisette(dir, &adi_identifier)?;
     let mut client = Client::new();
-    let outcome = client.login(&email, &password, &mut *ani)?;
+    record_login_attempt(dir)?;
+    let outcome = match client.login(&email, &password, &mut *ani) {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            record_login_failure(dir)?;
+            return Err(e);
+        }
+    };
     let mut cfg = load_config(dir);
     cfg.apple_id_email = Some(email.clone());
     let _ = save_config(dir, &cfg);
     if outcome == AuthOutcome::NeedsTwoFactor {
-        client.trigger_2fa(&mut *ani)?;
+        if let Err(e) = client.trigger_2fa(&mut *ani) {
+            record_login_failure(dir)?;
+            return Err(e);
+        }
         client.save_state(&client_state_path(dir))?;
         println!("2FA_REQUIRED: check your trusted device, then run: imsg twofa <code>");
         return Ok(2);
     }
     let _ = client.mme_login(&email, &headers.unique_device_id, &mut *ani);
     client.save_state(&client_state_path(dir))?;
+    record_login_success(dir)?;
     println!(
         "login OK: dsid={}",
-        client.login_session().map(|l| l.dsid.as_str()).unwrap_or("?")
+        client
+            .login_session()
+            .map(|l| l.dsid.as_str())
+            .unwrap_or("?")
     );
     Ok(0)
 }
 
 fn cmd_twofa(dir: &Path, code: &str) -> Result<()> {
+    refuse_retired_override_env()?;
+    guard_twofa_login(dir)?;
     let email = match resolve_email(dir) {
         Ok(e) => e,
         Err(_) => prompt_line("Apple ID email: ")?,
@@ -681,17 +708,34 @@ fn cmd_twofa(dir: &Path, code: &str) -> Result<()> {
     let (headers, adi_identifier) = device_identity(dir)?;
     let mut ani = anisette(dir, &adi_identifier)?;
     let mut client = load_client(dir)?;
-    client.submit_2fa(code, &mut *ani)?;
+    record_login_attempt(dir)?;
+    if let Err(e) = client.submit_2fa(code, &mut *ani) {
+        record_login_failure(dir)?;
+        return Err(e);
+    }
     std::thread::sleep(Duration::from_secs(1));
-    let outcome = client.login(&email, &password, &mut *ani)?;
+    let outcome = match client.login(&email, &password, &mut *ani) {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            record_login_failure(dir)?;
+            return Err(e);
+        }
+    };
     if outcome == AuthOutcome::NeedsTwoFactor {
-        return Err(IMessageError::Auth("2FA still required after code submission".into()));
+        record_login_failure(dir)?;
+        return Err(IMessageError::Auth(
+            "2FA still required after code submission".into(),
+        ));
     }
     let _ = client.mme_login(&email, &headers.unique_device_id, &mut *ani);
     client.save_state(&client_state_path(dir))?;
+    record_login_success(dir)?;
     println!(
         "2FA complete; session saved (dsid={})",
-        client.login_session().map(|l| l.dsid.as_str()).unwrap_or("?")
+        client
+            .login_session()
+            .map(|l| l.dsid.as_str())
+            .unwrap_or("?")
     );
     Ok(())
 }
@@ -784,7 +828,9 @@ fn cmd_doctor(dir: &Path) -> Result<i32> {
                 if ok {
                     println!("[OK]      IDS auth certificate ({msg})");
                 } else {
-                    println!("[WARN]    IDS auth certificate ({msg}) — run: imsg auth-cert --force");
+                    println!(
+                        "[WARN]    IDS auth certificate ({msg}) — run: imsg auth-cert --force"
+                    );
                     missing += 1;
                 }
             }
@@ -803,10 +849,15 @@ fn cmd_doctor(dir: &Path) -> Result<i32> {
                 .map(|(_, na)| format_validity(na))
                 .unwrap_or((true, "validity unknown".into()));
             if push.token.is_empty() {
-                println!("[WARN]    APNs push identity has empty token — run: imsg enroll-push --force");
+                println!(
+                    "[WARN]    APNs push identity has empty token — run: imsg enroll-push --force"
+                );
                 missing += 1;
             } else if !valid.0 {
-                println!("[WARN]    APNs push certificate ({}) — run: imsg enroll-push --force", valid.1);
+                println!(
+                    "[WARN]    APNs push certificate ({}) — run: imsg enroll-push --force",
+                    valid.1
+                );
                 missing += 1;
             } else {
                 println!(
@@ -889,6 +940,7 @@ fn cmd_doctor(dir: &Path) -> Result<i32> {
 }
 
 fn cmd_setup(dir: &Path) -> Result<()> {
+    use std::io::IsTerminal;
     println!("imsg {} guided setup", VERSION);
     println!("State directory: {}", dir.display());
     println!();
@@ -910,6 +962,7 @@ fn cmd_setup(dir: &Path) -> Result<()> {
         if reuse.eq_ignore_ascii_case("n") || reuse.eq_ignore_ascii_case("no") {
             let email = prompt_line("Apple ID email: ")?;
             let password = prompt_password("Apple ID password: ")?;
+            mint_setup_relogin_approval(dir, std::io::stdin().is_terminal())?;
             setup_login_flow(dir, &email, &password, &mut cfg)?;
         }
     } else {
@@ -951,7 +1004,9 @@ fn cmd_setup(dir: &Path) -> Result<()> {
     } else {
         println!("Choose how to configure an APNs push certificate:");
         println!("  1) Import existing Apple Push Services cert and private key (recommended)");
-        println!("  2) Enroll via Apple Albert (requires IMSG_ALBERT_FAIRPLAY_KEY_B64 + cert chain)");
+        println!(
+            "  2) Enroll via Apple Albert (requires IMSG_ALBERT_FAIRPLAY_KEY_B64 + cert chain)"
+        );
         let choice = prompt_line("Select [1]: ")?;
         if choice == "2" {
             cmd_enroll_push(dir, false)?;
@@ -1001,7 +1056,11 @@ fn cmd_setup(dir: &Path) -> Result<()> {
             prompt_line("Default iMessage handle (email or +phone): ")?
         } else {
             let v = prompt_line(&format!("Default iMessage handle [{fallback}]: "))?;
-            if v.is_empty() { fallback } else { v }
+            if v.is_empty() {
+                fallback
+            } else {
+                v
+            }
         };
         normalize_handle(&entered)
     };
@@ -1048,7 +1107,11 @@ fn cmd_setup(dir: &Path) -> Result<()> {
                     prompt_line("BAA signer command (e.g. ./scripts/baa-signer/build-macos/identityservicesd or ssh host /path/to/identityservicesd): ")?
                 } else {
                     let v = prompt_line(&format!("BAA signer command [{default_cmd}]: "))?;
-                    if v.is_empty() { default_cmd } else { v }
+                    if v.is_empty() {
+                        default_cmd
+                    } else {
+                        v
+                    }
                 };
                 cfg.baa_cmd = Some(cmd.clone());
                 cfg.baa_url = None;
@@ -1063,6 +1126,7 @@ fn cmd_setup(dir: &Path) -> Result<()> {
                 baa_cmd.as_deref(),
                 false,
                 false,
+                false,
             )?;
         }
     }
@@ -1073,20 +1137,44 @@ fn cmd_setup(dir: &Path) -> Result<()> {
 }
 
 fn setup_login_flow(dir: &Path, email: &str, password: &str, cfg: &mut CliConfig) -> Result<()> {
+    refuse_retired_override_env()?;
+    guard_fresh_login(dir)?;
     let (headers, adi_identifier) = device_identity(dir)?;
     let mut ani = anisette(dir, &adi_identifier)?;
     let mut client = Client::new();
-    let outcome = client.login(email, password, &mut *ani)?;
+    record_login_attempt(dir)?;
+    let outcome = match client.login(email, password, &mut *ani) {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            record_login_failure(dir)?;
+            return Err(e);
+        }
+    };
     cfg.apple_id_email = Some(email.to_string());
     save_config(dir, cfg)?;
     if outcome == AuthOutcome::NeedsTwoFactor {
-        client.trigger_2fa(&mut *ani)?;
+        if let Err(e) = client.trigger_2fa(&mut *ani) {
+            record_login_failure(dir)?;
+            return Err(e);
+        }
         client.save_state(&client_state_path(dir))?;
         println!("Apple sent a 6-digit verification code to your trusted device.");
         let code = prompt_line("Enter 6-digit 2FA code: ")?;
-        client.submit_2fa(&code, &mut *ani)?;
-        let outcome2 = client.login(email, password, &mut *ani)?;
+        if let Err(e) = client.submit_2fa(&code, &mut *ani) {
+            record_login_failure(dir)?;
+            return Err(e);
+        }
+        guard_twofa_login(dir)?;
+        record_login_attempt(dir)?;
+        let outcome2 = match client.login(email, password, &mut *ani) {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                record_login_failure(dir)?;
+                return Err(e);
+            }
+        };
         if outcome2 == AuthOutcome::NeedsTwoFactor {
+            record_login_failure(dir)?;
             return Err(IMessageError::Auth(
                 "2FA still required after submitting code".into(),
             ));
@@ -1094,9 +1182,13 @@ fn setup_login_flow(dir: &Path, email: &str, password: &str, cfg: &mut CliConfig
     }
     let _ = client.mme_login(email, &headers.unique_device_id, &mut *ani);
     client.save_state(&client_state_path(dir))?;
+    record_login_success(dir)?;
     println!(
         "Signed in as {email} (dsid={})",
-        client.login_session().map(|l| l.dsid.as_str()).unwrap_or("?")
+        client
+            .login_session()
+            .map(|l| l.dsid.as_str())
+            .unwrap_or("?")
     );
     Ok(())
 }
@@ -1141,7 +1233,11 @@ fn cmd_status(dir: &Path) -> Result<()> {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
-                format!("cached ({} urls, fresh={})", bag.urls.len(), bag.is_fresh(now_s))
+                format!(
+                    "cached ({} urls, fresh={})",
+                    bag.urls.len(),
+                    bag.is_fresh(now_s)
+                )
             }
             None => "none (fetched on demand)".into(),
         }
@@ -1207,6 +1303,7 @@ fn cmd_status(dir: &Path) -> Result<()> {
             "none"
         }
     );
+    println!("kt:            library-only; peer keys are not KT-verified (kt_verified=null)");
     Ok(())
 }
 
@@ -1335,7 +1432,11 @@ fn cmd_import_push(
 fn save_bytes_0600(p: &Path, bytes: &[u8]) -> Result<()> {
     let mut suffix = [0u8; 6];
     rand::rngs::OsRng.fill_bytes(&mut suffix);
-    let tmp = p.with_extension(format!("tmp-{}-{}", std::process::id(), hex::encode(suffix)));
+    let tmp = p.with_extension(format!(
+        "tmp-{}-{}",
+        std::process::id(),
+        hex::encode(suffix)
+    ));
     #[cfg(unix)]
     {
         use std::io::Write as _;
@@ -1359,6 +1460,334 @@ fn save_bytes_0600(p: &Path, bytes: &[u8]) -> Result<()> {
     std::fs::rename(&tmp, p).map_err(|e| IMessageError::Storage(format!("rename: {e}")))
 }
 
+fn argv_has_flag(args: &[String], name: &str) -> bool {
+    let eq = format!("{name}=");
+    args.iter().any(|a| a == name || a.starts_with(&eq))
+}
+
+fn reject_baa_token_argv(args: &[String]) -> Result<()> {
+    if argv_has_flag(args, "--baa-token") {
+        return Err(IMessageError::Auth(
+            "--baa-token is rejected because argv is visible in process listings and shell history; \
+             use IMSG_BAA_TOKEN or --baa-token-file <PATH>"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+fn read_baa_token_file(path: &Path) -> Result<String> {
+    let raw = read_private_nofollow(path).map_err(|e| {
+        IMessageError::Auth(format!("read --baa-token-file {}: {e}", path.display()))
+    })?;
+    let raw = String::from_utf8(raw).map_err(|e| {
+        IMessageError::Auth(format!("read --baa-token-file {}: {e}", path.display()))
+    })?;
+    Ok(raw.trim_end_matches(['\r', '\n']).to_string())
+}
+
+fn resolve_baa_token(args: &[String]) -> Result<Option<String>> {
+    reject_baa_token_argv(args)?;
+    if argv_has_flag(args, "--baa-token-file") {
+        let Some(path) = flag_value(args, "--baa-token-file") else {
+            return Err(IMessageError::Auth("usage: --baa-token-file <PATH>".into()));
+        };
+        let token = read_baa_token_file(Path::new(&path))?;
+        if token.is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some(token));
+    }
+    Ok(std::env::var("IMSG_BAA_TOKEN")
+        .ok()
+        .map(|s| s.trim_end_matches(['\r', '\n']).to_string())
+        .filter(|s| !s.is_empty()))
+}
+
+fn reject_tlk_hex_argv(args: &[String]) -> Result<()> {
+    if argv_has_flag(args, "--tlk-hex") {
+        return Err(IMessageError::Crypto(
+            "--tlk-hex is rejected because argv is visible in process listings and shell history; \
+             use IMSG_CKKS_TLK_HEX or --tlk-file <PATH>"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+fn read_private_secret_file(path: &Path, flag_name: &str) -> Result<String> {
+    let raw = read_private_nofollow(path)
+        .map_err(|e| IMessageError::Auth(format!("read {flag_name} {}: {e}", path.display())))?;
+    let raw = String::from_utf8(raw)
+        .map_err(|e| IMessageError::Auth(format!("read {flag_name} {}: {e}", path.display())))?;
+    Ok(raw.trim_end_matches(['\r', '\n']).to_string())
+}
+
+fn resolve_ckks_tlk(args: &[String]) -> Result<Option<String>> {
+    reject_tlk_hex_argv(args)?;
+    if argv_has_flag(args, "--tlk-file") {
+        let Some(path) = flag_value(args, "--tlk-file") else {
+            return Err(IMessageError::Crypto("usage: --tlk-file <PATH>".into()));
+        };
+        let tlk = read_private_secret_file(Path::new(&path), "--tlk-file")?;
+        if tlk.is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some(tlk));
+    }
+    Ok(std::env::var("IMSG_CKKS_TLK_HEX")
+        .ok()
+        .map(|s| s.trim_end_matches(['\r', '\n']).to_string())
+        .filter(|s| !s.is_empty()))
+}
+
+fn redact_push_token_hex(token: &[u8]) -> String {
+    let hex = hex::encode(token);
+    if hex.len() <= 8 {
+        "<redacted>".into()
+    } else {
+        format!("{}…<redacted>", &hex[..8])
+    }
+}
+
+fn kt_inspect_row(target: &imsg::messages::DeviceTarget) -> serde_json::Value {
+    json!({
+        "participant": target.participant,
+        "push_token_hex": redact_push_token_hex(&target.push_token),
+        "has_ngm": target.ngm.is_some(),
+        "has_tetra_pq3": target.tetra.is_some(),
+        "tetra_version": target.tetra.as_ref().map(|x| x.tetra_version),
+        "linked_uris": target.linked_uris,
+        "kt_version": target.capabilities.kt_version,
+        "kt_verified": serde_json::Value::Null,
+        "kt_status": "unverified: Key Transparency is library-only and is not enforced on peer keys",
+    })
+}
+
+fn client_has_valid_session(dir: &Path) -> bool {
+    load_client(dir)
+        .ok()
+        .and_then(|c| {
+            c.login_session()
+                .map(|l| !l.needs_2fa && !l.dsid.is_empty())
+        })
+        .unwrap_or(false)
+}
+
+fn client_needs_2fa(dir: &Path) -> bool {
+    load_client(dir)
+        .ok()
+        .and_then(|c| c.login_session().map(|l| l.needs_2fa))
+        .unwrap_or(false)
+}
+
+fn load_guard_ledger(dir: &Path) -> Result<AttemptLedger> {
+    match AttemptLedger::load(dir) {
+        Ok(ledger) => Ok(ledger),
+        Err(e) => {
+            if consume_operator_approval(dir, ApprovalAction::ReseedLedger, &hardware_serial(dir))
+                .is_ok()
+            {
+                let ledger = AttemptLedger::default();
+                ledger.save(dir)?;
+                Ok(ledger)
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
+fn guard_twofa_login(dir: &Path) -> Result<()> {
+    let ledger = load_guard_ledger(dir)?;
+    ledger.check_login_cooldown(now_unix_secs())?;
+    if client_has_valid_session(dir) {
+        return Err(IMessageError::Auth(
+            "valid client.json session already exists; refusing twofa re-login to protect Anisette machine IDs"
+                .into(),
+        ));
+    }
+    if !client_needs_2fa(dir) {
+        return Err(IMessageError::Auth(
+            "imsg twofa is allowed only while a login session is pending 2FA".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn guard_fresh_login(dir: &Path) -> Result<()> {
+    let ledger = load_guard_ledger(dir)?;
+    ledger.check_login_cooldown(now_unix_secs())?;
+    if client_has_valid_session(dir) {
+        consume_operator_approval(dir, ApprovalAction::Relogin, &hardware_serial(dir)).map_err(
+            |_| {
+                IMessageError::Auth(
+                    "valid client.json session already exists; refusing fresh login to protect Anisette machine IDs \
+                     (create a single-use approval with `imsg approve relogin`)"
+                        .into(),
+                )
+            },
+        )?;
+    }
+    Ok(())
+}
+
+fn record_login_attempt(dir: &Path) -> Result<()> {
+    let mut ledger = load_guard_ledger(dir)?;
+    ledger.record_login_attempt(now_unix_secs());
+    ledger.save(dir)
+}
+
+fn record_login_failure(dir: &Path) -> Result<()> {
+    let mut ledger = load_guard_ledger(dir)?;
+    ledger.record_login_failure(now_unix_secs());
+    ledger.save(dir)
+}
+
+fn record_login_success(dir: &Path) -> Result<()> {
+    let mut ledger = load_guard_ledger(dir)?;
+    ledger.record_login_success(now_unix_secs());
+    ledger.save(dir)
+}
+
+fn hardware_serial(dir: &Path) -> String {
+    load_json(&dir.join("device.json"))
+        .ok()
+        .and_then(|v| {
+            v.get("serial_number")
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "default".into())
+}
+
+fn refuse_retired_override_env() -> Result<()> {
+    refuse_retired_override_values(
+        std::env::var_os("IMSG_ALLOW_RELOGIN").is_some(),
+        std::env::var_os("IMSG_OVERRIDE_REGISTER_SLOT_CAP").is_some(),
+        std::env::var_os("IMSG_CONFIRM_FORCE_REGISTER").is_some(),
+    )
+}
+
+fn refuse_retired_override_values(relogin: bool, slot_cap: bool, force: bool) -> Result<()> {
+    let mut set = Vec::new();
+    if relogin {
+        set.push("IMSG_ALLOW_RELOGIN");
+    }
+    if slot_cap {
+        set.push("IMSG_OVERRIDE_REGISTER_SLOT_CAP");
+    }
+    if force {
+        set.push("IMSG_CONFIRM_FORCE_REGISTER");
+    }
+    if set.is_empty() {
+        return Ok(());
+    }
+    Err(IMessageError::Auth(format!(
+        "{} is no longer honored; create a single-use approval with `imsg approve` on an interactive terminal",
+        set.join(", ")
+    )))
+}
+
+fn guard_renew_attempt(dir: &Path) -> Result<()> {
+    let ledger = load_guard_ledger(dir)?;
+    let now = now_unix_secs();
+    ledger.check_register_cooldown(now)?;
+    ledger.check_register_slot_cap(&hardware_serial(dir), false)?;
+    Ok(())
+}
+
+fn record_renew_attempt(dir: &Path) -> Result<()> {
+    let mut ledger = load_guard_ledger(dir)?;
+    ledger.record_renew_attempt(&hardware_serial(dir), now_unix_secs());
+    ledger.save(dir)
+}
+
+/// Record a refused renewal without consuming a per-serial registration slot.
+fn record_renew_refusal(dir: &Path) -> Result<()> {
+    let mut ledger = load_guard_ledger(dir)?;
+    ledger.record_renew_refusal(&hardware_serial(dir), now_unix_secs());
+    ledger.save(dir)
+}
+
+fn require_approval_terminal(stdin_is_terminal: bool) -> Result<()> {
+    if stdin_is_terminal {
+        return Ok(());
+    }
+    Err(IMessageError::Auth(
+        "approval files require an interactive terminal; automation cannot mint them. Run `imsg approve relogin` on a terminal"
+            .into(),
+    ))
+}
+
+fn mint_setup_relogin_approval(dir: &Path, stdin_is_terminal: bool) -> Result<()> {
+    require_approval_terminal(stdin_is_terminal)?;
+    write_operator_approval(dir, ApprovalAction::Relogin, &hardware_serial(dir))
+}
+
+fn guard_register_attempt(dir: &Path, operator_force: bool) -> Result<()> {
+    refuse_retired_override_env()?;
+    let serial = hardware_serial(dir);
+    if operator_force {
+        consume_operator_approval(dir, ApprovalAction::RegisterForce, &serial).map_err(|_| {
+            IMessageError::Ids(
+                "register --force requires a single-use approval file; run `imsg approve register-force` on an interactive terminal"
+                    .into(),
+            )
+        })?;
+    }
+    let ledger = load_guard_ledger(dir)?;
+    let now = now_unix_secs();
+    ledger.check_register_cooldown(now)?;
+    if ledger.check_register_slot_cap(&serial, false).is_err() {
+        consume_operator_approval(dir, ApprovalAction::RegisterSlotOverride, &serial).map_err(
+            |_| {
+                IMessageError::Ids(format!(
+                    "registration attempt cap reached for serial {serial}; refusing to protect Apple's ~10 registrations per serial \
+                     (run `imsg approve register-slot-override` on an interactive terminal)"
+                ))
+            },
+        )?;
+    }
+    Ok(())
+}
+
+fn record_register_attempt(dir: &Path) -> Result<()> {
+    let mut ledger = load_guard_ledger(dir)?;
+    ledger.record_register_attempt(&hardware_serial(dir), now_unix_secs());
+    ledger.save(dir)
+}
+
+fn record_register_failure(dir: &Path) -> Result<()> {
+    let mut ledger = load_guard_ledger(dir)?;
+    ledger.record_register_failure(now_unix_secs());
+    ledger.save(dir)
+}
+
+fn record_register_success(dir: &Path) -> Result<()> {
+    let mut ledger = load_guard_ledger(dir)?;
+    ledger.record_register_success();
+    ledger.save(dir)
+}
+
+fn cmd_approve(dir: &Path, action_name: &str) -> Result<()> {
+    use std::io::IsTerminal;
+    require_approval_terminal(std::io::stdin().is_terminal())?;
+    let action = ApprovalAction::parse(action_name)?;
+    write_operator_approval(dir, action, &hardware_serial(dir))?;
+    println!(
+        "wrote single-use {} approval (expires in 10 minutes)",
+        action.as_str()
+    );
+    Ok(())
+}
+
+fn command_needs_state_lock(cmd: &str) -> bool {
+    !matches!(cmd, "doctor" | "status" | "chats" | "history")
+}
+
 fn build_baa_signer(
     baa_url: Option<&str>,
     baa_token: Option<&str>,
@@ -1371,7 +1800,7 @@ fn build_baa_signer(
         (Some(url), None) => Ok(Some(Box::new(RemoteBaaSigner::http(
             url,
             baa_token.map(str::to_string),
-        )))),
+        )?))),
         (None, Some(cmd)) => Ok(Some(Box::new(RemoteBaaSigner::from_command_line(cmd)?))),
         (None, None) => Ok(None),
     }
@@ -1380,7 +1809,11 @@ fn build_baa_signer(
 fn preflight_baa_signer(signer: &dyn BaaSigner) -> Result<(usize, usize, usize)> {
     let chain = signer.baa_cert_chain()?;
     let sig = signer.sign_ecdsa_sha256(b"imsg-baa-preflight")?;
-    Ok((chain.leaf_der.len(), chain.intermediate_der.len(), sig.len()))
+    Ok((
+        chain.leaf_der.len(),
+        chain.intermediate_der.len(),
+        sig.len(),
+    ))
 }
 
 fn find_self_target<'a>(
@@ -1390,7 +1823,11 @@ fn find_self_target<'a>(
     targets.iter().find(|t| t.push_token == push_token)
 }
 
-fn verify_self_published(dir: &Path, handle: &str, expected_token: &[u8]) -> Result<(usize, bool, bool)> {
+fn verify_self_published(
+    dir: &Path,
+    handle: &str,
+    expected_token: &[u8],
+) -> Result<(usize, bool, bool)> {
     let mut bundle = open_courier_bundle(dir, handle)?;
     let signer = IdSigningKey::Rsa {
         key: &bundle.ids_key,
@@ -1449,9 +1886,8 @@ fn cmd_verify(
     let push = PushIdentity::load_json(&dir.join("push_identity.json"))?.ok_or_else(|| {
         IMessageError::Apns("missing push_identity.json (run: imsg enroll-push)".into())
     })?;
-    let ids_cert = std::fs::read(dir.join("ids_cert.der")).map_err(|_| {
-        IMessageError::Ids("missing ids_cert.der (run: imsg register)".into())
-    })?;
+    let ids_cert = std::fs::read(dir.join("ids_cert.der"))
+        .map_err(|_| IMessageError::Ids("missing ids_cert.der (run: imsg register)".into()))?;
     let (_, na) = cert_validity_unix(&ids_cert)?;
     let (valid, msg) = format_validity(na);
     if !valid {
@@ -1478,12 +1914,11 @@ fn cmd_verify(
             cert_der: &bundle.ids_cert,
         };
         let probe_text = format!("imsg verify loopback {}", now_unix_secs());
-        let msg = imsg::messages::IMMessage::new_text(
-            &probe_text,
-            vec![handle.clone()],
-            handle.clone(),
-        );
-        let targets = bundle.messenger.query_devices(std::slice::from_ref(&handle), &signer)?;
+        let msg =
+            imsg::messages::IMMessage::new_text(&probe_text, vec![handle.clone()], handle.clone());
+        let targets = bundle
+            .messenger
+            .query_devices(std::slice::from_ref(&handle), &signer)?;
         let guid = bundle.messenger.send_message_to_devices(&msg, &targets)?;
         println!("[INFO] Sent PQ3 loopback probe guid={guid}; waiting up to 10s for Apple confirm/delivery...");
         let known = HashMap::new();
@@ -1498,7 +1933,9 @@ fn cmd_verify(
             print_received_event(ev);
             match ev {
                 ReceivedEvent::SendConfirm { status: 0, .. } => confirmed = true,
-                ReceivedEvent::Message { msg: m, .. } if m.text == probe_text => received_back = true,
+                ReceivedEvent::Message { msg: m, .. } if m.text == probe_text => {
+                    received_back = true
+                }
                 _ => {}
             }
         }
@@ -1518,6 +1955,285 @@ fn cmd_verify(
     Ok(())
 }
 
+fn cert_in_renewal_window(dir: &Path) -> bool {
+    let Ok(existing) = std::fs::read(dir.join("ids_cert.der")) else {
+        return false;
+    };
+    let Ok((_nb, na)) = cert_validity_unix(&existing) else {
+        return false;
+    };
+    na <= now_unix_secs().saturating_add(7 * 86_400)
+}
+
+#[cfg(test)]
+fn cmd_renew_registration(
+    dir: &Path,
+    handle: &str,
+    baa_url: Option<&str>,
+    baa_token: Option<&str>,
+    baa_cmd: Option<&str>,
+    refresh_required: bool,
+) -> Result<()> {
+    let result =
+        renew_registration_inner(dir, handle, baa_url, baa_token, baa_cmd, refresh_required);
+    if let Err(err) = result {
+        // A failed ledger save fails the renewal. Auto-renew never escalates.
+        record_register_failure(dir)?;
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn renew_registration_inner(
+    dir: &Path,
+    handle: &str,
+    baa_url: Option<&str>,
+    baa_token: Option<&str>,
+    baa_cmd: Option<&str>,
+    refresh_required: bool,
+) -> Result<()> {
+    if !dir.join("ids_cert.der").exists() {
+        record_renew_refusal(dir)?;
+        return Err(IMessageError::Ids(
+            "auto-renew refused: no existing ids_cert.der; renewal cannot perform a fresh registration"
+                .into(),
+        ));
+    }
+    if !refresh_required && !cert_in_renewal_window(dir) {
+        record_renew_refusal(dir)?;
+        return Err(IMessageError::Ids(
+            "auto-renew refused: ids_cert.der is outside the 7-day renewal window and the server did not request a refresh"
+                .into(),
+        ));
+    }
+    perform_ids_register(
+        dir,
+        handle,
+        baa_url,
+        baa_token,
+        baa_cmd,
+        RegisterFlags {
+            force: false,
+            skip_verify: false,
+            operator_force: false,
+            renewal: true,
+            external_ledger: false,
+        },
+    )
+}
+
+struct RegisterFlags {
+    force: bool,
+    skip_verify: bool,
+    operator_force: bool,
+    renewal: bool,
+    /// When true, the listen auto-renew entry point already reserved the
+    /// ledger slot and will record success or failure itself.
+    external_ledger: bool,
+}
+
+/// Registration seam used by `listen --auto-renew`.
+///
+/// Production calls the real non-force renewal. Tests substitute a stub.
+/// Auto-renew must call [`Registrar::renew`] only; [`Registrar::register_force`]
+/// exists so a mistaken escalation is observable.
+trait Registrar {
+    fn renew(&mut self, req: &RenewRequest<'_>) -> Result<RenewalSignal>;
+    #[allow(dead_code)]
+    fn register_force(&mut self, req: &RenewRequest<'_>) -> Result<()>;
+}
+
+struct RenewRequest<'a> {
+    dir: &'a Path,
+    handle: &'a str,
+    baa_url: Option<&'a str>,
+    baa_token: Option<&'a str>,
+    baa_cmd: Option<&'a str>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RenewalSignal {
+    Done,
+    RefreshRequired,
+}
+
+struct ProductionRegistrar;
+
+impl Registrar for ProductionRegistrar {
+    fn renew(&mut self, req: &RenewRequest<'_>) -> Result<RenewalSignal> {
+        perform_ids_register(
+            req.dir,
+            req.handle,
+            req.baa_url,
+            req.baa_token,
+            req.baa_cmd,
+            RegisterFlags {
+                force: false,
+                skip_verify: false,
+                operator_force: false,
+                renewal: true,
+                external_ledger: true,
+            },
+        )?;
+        Ok(RenewalSignal::Done)
+    }
+
+    fn register_force(&mut self, req: &RenewRequest<'_>) -> Result<()> {
+        cmd_register(
+            req.dir,
+            req.handle,
+            req.baa_url,
+            req.baa_token,
+            req.baa_cmd,
+            true,
+            false,
+            true,
+        )
+    }
+}
+
+struct AutoRenewStep {
+    stopped: bool,
+    renewed: bool,
+    alert: Option<String>,
+}
+
+/// Auto-renew entry point used by `listen --auto-renew`.
+///
+/// Renewal runs only when the existing cert is inside the 7-day window or the
+/// server requested a refresh. The ledger slot is reserved before the
+/// registrar is called. Failure raises `renewal_due` and stops; this path
+/// never calls [`Registrar::register_force`].
+fn run_listen_auto_renew(
+    dir: &Path,
+    handle: &str,
+    opts: &ListenOptions,
+    store: &LocalStore,
+    registrar: &mut dyn Registrar,
+    refresh_required: bool,
+    stopped: &mut bool,
+) -> Result<AutoRenewStep> {
+    if !opts.auto_renew || *stopped {
+        return Ok(AutoRenewStep {
+            stopped: *stopped,
+            renewed: false,
+            alert: None,
+        });
+    }
+    let now_s = now_unix_secs();
+    let scheduled_due = store
+        .registration_schedule()
+        .map(|(_reg, renew)| now_s >= renew)
+        .unwrap_or(false);
+    if !refresh_required && !scheduled_due {
+        return Ok(AutoRenewStep {
+            stopped: false,
+            renewed: false,
+            alert: None,
+        });
+    }
+
+    let refuse = |dir: &Path, stopped: &mut bool, message: &str| -> Result<AutoRenewStep> {
+        record_renew_refusal(dir)?;
+        record_register_failure(dir)?;
+        *stopped = true;
+        Ok(AutoRenewStep {
+            stopped: true,
+            renewed: false,
+            alert: Some(format!(
+                "[ids] renewal_due: auto-renew stopped without escalating to --force: {message}"
+            )),
+        })
+    };
+
+    if !dir.join("ids_cert.der").exists() {
+        return refuse(
+            dir,
+            stopped,
+            "auto-renew refused: no existing ids_cert.der; renewal cannot perform a fresh registration",
+        );
+    }
+    if !refresh_required && !cert_in_renewal_window(dir) {
+        return refuse(
+            dir,
+            stopped,
+            "auto-renew refused: ids_cert.der is outside the 7-day renewal window and the server did not request a refresh",
+        );
+    }
+
+    if let Err(err) = guard_renew_attempt(dir) {
+        record_renew_refusal(dir)?;
+        record_register_failure(dir)?;
+        *stopped = true;
+        return Ok(AutoRenewStep {
+            stopped: true,
+            renewed: false,
+            alert: Some(format!(
+                "[ids] renewal_due: auto-renew stopped without escalating to --force: {err}"
+            )),
+        });
+    }
+    record_renew_attempt(dir)?;
+
+    let req = RenewRequest {
+        dir,
+        handle,
+        baa_url: opts.baa_url.as_deref(),
+        baa_token: opts.baa_token.as_deref(),
+        baa_cmd: opts.baa_cmd.as_deref(),
+    };
+    let mut signal = match registrar.renew(&req) {
+        Ok(signal) => signal,
+        Err(err) => {
+            record_register_failure(dir)?;
+            *stopped = true;
+            return Ok(AutoRenewStep {
+                stopped: true,
+                renewed: false,
+                alert: Some(format!(
+                    "[ids] renewal_due: auto-renew stopped without escalating to --force: {err}"
+                )),
+            });
+        }
+    };
+    if signal == RenewalSignal::RefreshRequired {
+        signal = match registrar.renew(&req) {
+            Ok(signal) => signal,
+            Err(err) => {
+                record_register_failure(dir)?;
+                *stopped = true;
+                return Ok(AutoRenewStep {
+                    stopped: true,
+                    renewed: false,
+                    alert: Some(format!(
+                        "[ids] renewal_due: auto-renew stopped without escalating to --force: {err}"
+                    )),
+                });
+            }
+        };
+        if signal == RenewalSignal::RefreshRequired {
+            record_register_failure(dir)?;
+            *stopped = true;
+            return Ok(AutoRenewStep {
+                stopped: true,
+                renewed: false,
+                alert: Some(
+                    "[ids] renewal_due: auto-renew stopped without escalating to --force: registrar still requires refresh"
+                        .into(),
+                ),
+            });
+        }
+    }
+    record_register_success(dir)?;
+    Ok(AutoRenewStep {
+        stopped: false,
+        renewed: true,
+        alert: None,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn cmd_register(
     dir: &Path,
     handle: &str,
@@ -1526,10 +2242,42 @@ fn cmd_register(
     baa_cmd: Option<&str>,
     force: bool,
     skip_verify: bool,
+    operator_force: bool,
 ) -> Result<()> {
+    perform_ids_register(
+        dir,
+        handle,
+        baa_url,
+        baa_token,
+        baa_cmd,
+        RegisterFlags {
+            force,
+            skip_verify,
+            operator_force,
+            renewal: false,
+            external_ledger: false,
+        },
+    )
+}
+
+fn perform_ids_register(
+    dir: &Path,
+    handle: &str,
+    baa_url: Option<&str>,
+    baa_token: Option<&str>,
+    baa_cmd: Option<&str>,
+    flags: RegisterFlags,
+) -> Result<()> {
+    let RegisterFlags {
+        force,
+        skip_verify,
+        operator_force,
+        renewal,
+        external_ledger,
+    } = flags;
     let ids_cert_path = dir.join("ids_cert.der");
     let ngm_path = dir.join("ngm_identity.json");
-    if ids_cert_path.exists() && ngm_path.exists() && !force {
+    if ids_cert_path.exists() && ngm_path.exists() && !force && !renewal {
         let now_s = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -1544,6 +2292,19 @@ fn cmd_register(
                 }
             }
         }
+    }
+    if renewal {
+        // Reserve the per-serial slot before any signer call. Renewal never
+        // consumes a force or slot-cap approval and never escalates to --force.
+        if !external_ledger {
+            if let Err(err) = guard_renew_attempt(dir) {
+                record_renew_refusal(dir)?;
+                return Err(err);
+            }
+            record_renew_attempt(dir)?;
+        }
+    } else {
+        guard_register_attempt(dir, operator_force)?;
     }
 
     let client = load_client(dir)?;
@@ -1602,8 +2363,9 @@ fn cmd_register(
 
     let mut nac = PureRustNacProvider::new();
     let vd_b64 = nac.generate_validation_data()?;
-    let vd = base64::engine::Engine::decode(&base64::engine::general_purpose::STANDARD, vd_b64.trim())
-        .map_err(|e| IMessageError::Crypto(format!("decode NAC vd: {e}")))?;
+    let vd =
+        base64::engine::Engine::decode(&base64::engine::general_purpose::STANDARD, vd_b64.trim())
+            .map_err(|e| IMessageError::Crypto(format!("decode NAC vd: {e}")))?;
 
     let mut req = build_register_request(
         &user_id,
@@ -1618,23 +2380,49 @@ fn cmd_register(
     )?;
     let reg_rsa = RsaPrivateKey::from_pkcs1_der(auth.reg_key.pkcs1_der())?;
     let push_sig = push.push_signature_material(&req.body_bytes);
-    let auth_sig =
-        AuthSignatureMaterial::from_rsa_key(&reg_rsa, &auth.auth_cert_der, &req.body_bytes, &push.token);
+    let auth_sig = AuthSignatureMaterial::from_rsa_key(
+        &reg_rsa,
+        &auth.auth_cert_der,
+        &req.body_bytes,
+        &push.token,
+    );
     req = req.with_signatures(Some(&push_sig), Some(&auth_sig));
     if baa_signer.is_some() {
         req.headers.push(("absinthe-baa".into(), "true".into()));
     }
 
     let ids_client = IdsClient::new();
-    let resp = ids_client.register_with_baa(&req, &push.token, baa_signer.as_deref(), true)?;
-    let dict = resp
-        .as_dictionary()
-        .ok_or_else(|| IMessageError::Ids("id-register response is not a dict".into()))?;
+    if !renewal {
+        record_register_attempt(dir)?;
+    }
+    let resp = match ids_client.register_with_baa(&req, &push.token, baa_signer.as_deref(), true) {
+        Ok(resp) => resp,
+        Err(e) => {
+            if !renewal {
+                record_register_failure(dir)?;
+            }
+            return Err(e);
+        }
+    };
+    let dict = match resp.as_dictionary() {
+        Some(dict) => dict,
+        None => {
+            if !renewal {
+                record_register_failure(dir)?;
+            }
+            return Err(IMessageError::Ids(
+                "id-register response is not a dict".into(),
+            ));
+        }
+    };
     let top_status = dict
         .get("status")
         .and_then(|v| v.as_signed_integer())
         .unwrap_or(-1);
     if top_status != 0 {
+        if !renewal {
+            record_register_failure(dir)?;
+        }
         return Err(IMessageError::Ids(format!(
             "id-register top status {top_status}"
         )));
@@ -1650,6 +2438,9 @@ fn cmd_register(
         .and_then(|v| v.as_signed_integer())
         .unwrap_or(-1);
     if svc_status != 0 {
+        if !renewal {
+            record_register_failure(dir)?;
+        }
         return Err(IMessageError::Ids(format!(
             "id-register service status {svc_status}"
         )));
@@ -1665,6 +2456,9 @@ fn cmd_register(
         .and_then(|v| v.as_signed_integer())
         .unwrap_or(-1);
     if user_status != 0 {
+        if !renewal {
+            record_register_failure(dir)?;
+        }
         return Err(IMessageError::Ids(format!(
             "id-register user status {user_status}"
         )));
@@ -1676,6 +2470,9 @@ fn cmd_register(
 
     save_bytes_0600(&ids_cert_path, cert_der)?;
     save_bytes_0600(&dir.join("ids_key.der"), auth.reg_key.pkcs1_der())?;
+    if !external_ledger {
+        record_register_success(dir)?;
+    }
 
     let now_s = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1807,14 +2604,41 @@ fn cmd_handles(dir: &Path) -> Result<()> {
 }
 
 fn open_private_append(path: &str) -> Result<std::fs::File> {
+    let p = Path::new(path);
+    if let Ok(meta) = std::fs::symlink_metadata(p) {
+        if meta.file_type().is_symlink() {
+            return Err(IMessageError::Storage(format!(
+                "refusing to append to symlink {}",
+                p.display()
+            )));
+        }
+    }
     let mut opts = std::fs::OpenOptions::new();
     opts.create(true).append(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         opts.mode(0o600);
+        opts.custom_flags(unix_nofollow_flag());
     }
-    Ok(opts.open(path)?)
+    let file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = file
+            .metadata()
+            .map_err(|e| IMessageError::Storage(format!("stat {}: {e}", p.display())))?
+            .permissions()
+            .mode();
+        if mode & 0o077 != 0 {
+            return Err(IMessageError::Storage(format!(
+                "refusing to append to {}: existing file mode {:04o} is group/other-accessible; chmod 0600 first",
+                p.display(),
+                mode & 0o777
+            )));
+        }
+    }
+    Ok(file)
 }
 
 fn cmd_read(dir: &Path, out_path: &str) -> Result<()> {
@@ -1837,7 +2661,7 @@ fn cmd_read(dir: &Path, out_path: &str) -> Result<()> {
         let unchanged = next.as_deref() == token.as_deref();
         if let Some(t) = next.filter(|t| !t.is_empty()) {
             store.set_sync_token(MSG_ZONE, &t);
-            let _ = std::fs::write(dir.join("sync_token"), &t);
+            save_bytes_0600(&dir.join("sync_token"), &t)?;
             token = Some(t);
         } else {
             break;
@@ -1862,7 +2686,7 @@ fn cmd_poll(dir: &Path, interval: u64, out_path: &str) -> Result<()> {
         let unchanged = next.as_deref() == token.as_deref();
         if let Some(t) = next.filter(|t| !t.is_empty()) {
             store.set_sync_token(MSG_ZONE, &t);
-            let _ = std::fs::write(dir.join("sync_token"), &t);
+            save_bytes_0600(&dir.join("sync_token"), &t)?;
             token = Some(t);
         } else {
             break;
@@ -1891,7 +2715,7 @@ fn cmd_poll(dir: &Path, interval: u64, out_path: &str) -> Result<()> {
                 if let Some(t) = next {
                     if !t.is_empty() && Some(t.as_slice()) != token.as_deref() {
                         store.set_sync_token(MSG_ZONE, &t);
-                        let _ = std::fs::write(dir.join("sync_token"), &t);
+                        save_bytes_0600(&dir.join("sync_token"), &t)?;
                         token = Some(t);
                         changed = true;
                     }
@@ -1914,21 +2738,26 @@ struct CourierBundle {
 }
 
 fn open_courier_bundle(dir: &Path, handle: &str) -> Result<CourierBundle> {
-    let (push_cert, push_key, push_token, push_from_json) =
-        if let Some(push) = PushIdentity::load_json(&dir.join("push_identity.json"))? {
-            let tok = if push.token.is_empty() { None } else { Some(push.token) };
-            (push.cert_der, push.key, tok, true)
+    let (push_cert, push_key, push_token, push_from_json) = if let Some(push) =
+        PushIdentity::load_json(&dir.join("push_identity.json"))?
+    {
+        let tok = if push.token.is_empty() {
+            None
         } else {
-            let push_cert = std::fs::read(dir.join("push_cert.der")).map_err(|_| {
-                IMessageError::Apns(format!(
-                    "missing {} or push_cert.der (run: imsg import-push <cert> <key> --connect)",
-                    dir.join("push_identity.json").display()
-                ))
-            })?;
-            let push_key = RsaPrivateKey::from_pkcs1_der(&std::fs::read(dir.join("push_key.der"))?)?;
-            let push_token = std::fs::read(dir.join("push_token.bin")).ok();
-            (push_cert, push_key, push_token, false)
+            Some(push.token)
         };
+        (push.cert_der, push.key, tok, true)
+    } else {
+        let push_cert = std::fs::read(dir.join("push_cert.der")).map_err(|_| {
+            IMessageError::Apns(format!(
+                "missing {} or push_cert.der (run: imsg import-push <cert> <key> --connect)",
+                dir.join("push_identity.json").display()
+            ))
+        })?;
+        let push_key = RsaPrivateKey::from_pkcs1_der(&std::fs::read(dir.join("push_key.der"))?)?;
+        let push_token = std::fs::read(dir.join("push_token.bin")).ok();
+        (push_cert, push_key, push_token, false)
+    };
     let ids_cert = std::fs::read(dir.join("ids_cert.der"))?;
     let ids_key = RsaPrivateKey::from_pkcs1_der(&std::fs::read(dir.join("ids_key.der"))?)?;
     let msg_id = IdsMessageIdentity::from_der(
@@ -1951,7 +2780,7 @@ fn open_courier_bundle(dir: &Path, handle: &str) -> Result<CourierBundle> {
             };
             let _ = updated.save_json(&dir.join("push_identity.json"));
         } else {
-            let _ = std::fs::write(dir.join("push_token.bin"), tok);
+            save_bytes_0600(&dir.join("push_token.bin"), tok)?;
         }
     }
     let mut messenger = Messenger::new(courier, msg_id, handle.to_string())?;
@@ -2076,11 +2905,9 @@ fn cmd_courier_send_rich(
             || opts.text_effect.is_some();
         let mut msg = if has_rich {
             let fx = match opts.text_effect.as_deref() {
-                Some(name) => Some(
-                    imsg::message_ops::TextEffect::from_name(name).ok_or_else(|| {
-                        IMessageError::Protocol(format!("unknown --text-effect '{name}'"))
-                    })?,
-                ),
+                Some(name) => Some(imsg::message_ops::TextEffect::from_name(name).ok_or_else(
+                    || IMessageError::Protocol(format!("unknown --text-effect '{name}'")),
+                )?),
                 None => None,
             };
             let run = imsg::message_ops::RichTextRun {
@@ -2098,11 +2925,7 @@ fn cmd_courier_send_rich(
                 handle.clone(),
             )
         } else {
-            imsg::messages::IMMessage::new_text(
-                text,
-                participants.clone(),
-                handle.clone(),
-            )
+            imsg::messages::IMMessage::new_text(text, participants.clone(), handle.clone())
         };
         msg.group_id = group_id.clone();
         msg.group_name = opts.group_name.clone();
@@ -2214,14 +3037,7 @@ fn cmd_courier_send_file(
     }
     let targets = bundle.messenger.query_devices(&uris, &signer)?;
     let (guid, att) = bundle.messenger.send_attachment_with_meta(
-        &group_id,
-        filename,
-        &data,
-        uti,
-        mime,
-        caption,
-        &targets,
-        &mmcs_cfg,
+        &group_id, filename, &data, uti, mime, caption, &targets, &mmcs_cfg,
     )?;
     // Persist the advanced PQ3/Tetra ratchet send_index immediately so a
     // downstream --verify-download or --wait error cannot roll it back.
@@ -2252,9 +3068,11 @@ fn cmd_courier_send_file(
     }
     if wait_secs > 0 {
         let known = HashMap::new();
-        let events = bundle
-            .messenger
-            .poll_messages_with_signer(Duration::from_secs(wait_secs), &known, Some(&signer))?;
+        let events = bundle.messenger.poll_messages_with_signer(
+            Duration::from_secs(wait_secs),
+            &known,
+            Some(&signer),
+        )?;
         for ev in &events {
             store.apply_event(ev);
             print_received_event(ev);
@@ -2627,8 +3445,7 @@ fn cmd_courier_react(
             "invalid reaction type {rtype} (expected 2000..2006 or 3000..3006)"
         )));
     };
-    let reaction =
-        imsg::message_ops::Reaction::from_index(idx, emoji.map(str::to_string))?;
+    let reaction = imsg::message_ops::Reaction::from_index(idx, emoji.map(str::to_string))?;
     let payload = imsg::message_ops::ReactionPayload {
         target_guid: guid.to_string(),
         target_part: Some(0),
@@ -2858,7 +3675,10 @@ fn cmd_listen(dir: &Path, opts: &ListenOptions) -> Result<()> {
         key: &bundle.ids_key,
         cert_der: &bundle.ids_cert,
     };
-    if let Ok(targets) = bundle.messenger.query_devices(std::slice::from_ref(&handle), &signer) {
+    if let Ok(targets) = bundle
+        .messenger
+        .query_devices(std::slice::from_ref(&handle), &signer)
+    {
         let now_s = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -2870,36 +3690,29 @@ fn cmd_listen(dir: &Path, opts: &ListenOptions) -> Result<()> {
     let deadline = opts
         .duration_secs
         .map(|s| std::time::Instant::now() + Duration::from_secs(s));
+    let mut auto_renew_stopped = false;
+    let mut registrar = ProductionRegistrar;
     loop {
-        if opts.auto_renew {
-            let now_s = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let due = store
-                .registration_schedule()
-                .map(|(_reg, renew)| now_s >= renew)
-                .unwrap_or(false);
-            if due {
-                eprintln!("[ids] scheduled cert renewal due; renewing via RemoteBaaSigner...");
-                match cmd_register(
-                    dir,
-                    &handle,
-                    opts.baa_url.as_deref(),
-                    opts.baa_token.as_deref(),
-                    opts.baa_cmd.as_deref(),
-                    true,
-                    false,
-                ) {
-                    Ok(()) => {
-                        if let Ok(reloaded) = LocalStore::open(dir) {
-                            store = reloaded;
-                        }
-                        if let Ok(cert) = std::fs::read(dir.join("ids_cert.der")) {
-                            bundle.ids_cert = cert;
-                        }
-                    }
-                    Err(e) => eprintln!("[ids] auto-renew failed: {e}"),
+        if opts.auto_renew && !auto_renew_stopped {
+            let step = run_listen_auto_renew(
+                dir,
+                &handle,
+                opts,
+                &store,
+                &mut registrar,
+                false,
+                &mut auto_renew_stopped,
+            )?;
+            if let Some(alert) = step.alert {
+                eprintln!("{alert}");
+            }
+            auto_renew_stopped = step.stopped;
+            if step.renewed {
+                if let Ok(reloaded) = LocalStore::open(dir) {
+                    store = reloaded;
+                }
+                if let Ok(cert) = std::fs::read(dir.join("ids_cert.der")) {
+                    bundle.ids_cert = cert;
                 }
             }
         }
@@ -2962,35 +3775,39 @@ fn cmd_listen(dir: &Path, opts: &ListenOptions) -> Result<()> {
                     let _ = store.snapshot_messenger(&bundle.messenger);
                     let _ = store.save();
                 }
-                if need_renew && opts.auto_renew {
+                if need_renew && opts.auto_renew && !auto_renew_stopped {
                     eprintln!("[ids] server requested registration refresh; renewing...");
-                    match cmd_register(
+                    let step = run_listen_auto_renew(
                         dir,
                         &handle,
-                        opts.baa_url.as_deref(),
-                        opts.baa_token.as_deref(),
-                        opts.baa_cmd.as_deref(),
+                        opts,
+                        &store,
+                        &mut registrar,
                         true,
-                        false,
-                    ) {
-                        Ok(()) => {
-                            if let Ok(reloaded) = LocalStore::open(dir) {
-                                store = reloaded;
-                            }
-                            if let Ok(cert) = std::fs::read(dir.join("ids_cert.der")) {
-                                bundle.ids_cert = cert;
-                            }
+                        &mut auto_renew_stopped,
+                    )?;
+                    if let Some(alert) = step.alert {
+                        eprintln!("{alert}");
+                    }
+                    auto_renew_stopped = step.stopped;
+                    if step.renewed {
+                        if let Ok(reloaded) = LocalStore::open(dir) {
+                            store = reloaded;
                         }
-                        Err(e) => eprintln!("[ids] auto-renew failed: {e}"),
+                        if let Ok(cert) = std::fs::read(dir.join("ids_cert.der")) {
+                            bundle.ids_cert = cert;
+                        }
                     }
                 }
             }
-            Err(e @ (IMessageError::Network(_) | IMessageError::Apns(_) | IMessageError::Io(_))) => {
+            Err(
+                e @ (IMessageError::Network(_) | IMessageError::Apns(_) | IMessageError::Io(_)),
+            ) => {
                 eprintln!("courier transport error ({e}); reconnecting with backoff...");
                 match bundle.messenger.reconnect(&mut bundle.lifecycle) {
                     Ok(token_changed) => {
                         if let Some(tok) = bundle.lifecycle.token() {
-                            let _ = std::fs::write(dir.join("push_token.bin"), tok);
+                            let _ = save_bytes_0600(&dir.join("push_token.bin"), tok);
                         }
                         if token_changed {
                             eprintln!("APNs rotated push token; IDS re-registration required");
@@ -3028,8 +3845,7 @@ fn cmd_photos(dir: &Path, deleted_only: bool) -> Result<()> {
     let zone = std::env::var("KC_PHOTOS_ZONE").unwrap_or_else(|_| "PrimarySync".into());
 
     if deleted_only {
-        let (deleted, _) =
-            imsg::photos::list_deleted_photos(&ck, &zone, &owner, None, &mut *ani)?;
+        let (deleted, _) = imsg::photos::list_deleted_photos(&ck, &zone, &owner, None, &mut *ani)?;
         for d in &deleted {
             println!(
                 "{} | type={} | deleted={} | expunged={} | tombstone={}",
@@ -3041,17 +3857,10 @@ fn cmd_photos(dir: &Path, deleted_only: bool) -> Result<()> {
     }
     let key_path = std::env::var("KC_PHOTOS_KEY")
         .unwrap_or_else(|_| dir.join("pcs_photos.bin").to_string_lossy().into_owned());
-    let raw = std::fs::read(&key_path).map_err(|e| {
-        IMessageError::CloudKit(format!("PCS Photos key at {}: {}", key_path, e))
-    })?;
+    let raw = std::fs::read(&key_path)
+        .map_err(|e| IMessageError::CloudKit(format!("PCS Photos key at {}: {}", key_path, e)))?;
     let (_pubx, svc_priv) = pcs_zone::parse_pcs_private_key(&raw)?;
-    let recs = imsg::photos::decrypt_photos_pcs_all(
-        &ck,
-        &svc_priv,
-        &zone,
-        &owner,
-        &mut *ani,
-    )?;
+    let recs = imsg::photos::decrypt_photos_pcs_all(&ck, &svc_priv, &zone, &owner, &mut *ani)?;
     for r in &recs {
         println!("{} ({} decrypted fields)", r.record_name, r.fields.len());
     }
@@ -3145,10 +3954,16 @@ fn cmd_anisette(dir: &Path, v3: bool) -> Result<()> {
     }
     obj.insert("X-Apple-I-MD".into(), json!(data.one_time_password));
     obj.insert("X-Apple-I-MD-M".into(), json!(data.machine_id));
-    obj.insert("X-Apple-I-MD-RINFO".into(), json!(data.routing_info_decimal()));
+    obj.insert(
+        "X-Apple-I-MD-RINFO".into(),
+        json!(data.routing_info_decimal()),
+    );
     obj.insert("X-Apple-I-MD-LU".into(), json!(data.local_user_uuid));
     obj.insert("X-Mme-Device-Id".into(), json!(data.device_id));
-    obj.insert("X-MMe-Client-Info".into(), json!(data.client_info_or_default()));
+    obj.insert(
+        "X-MMe-Client-Info".into(),
+        json!(data.client_info_or_default()),
+    );
     obj.insert("X-Apple-I-Client-Time".into(), json!(data.client_time));
     obj.insert("X-Apple-I-TimeZone".into(), json!(data.timezone));
     obj.insert("X-Apple-Locale".into(), json!(data.locale));
@@ -3170,7 +3985,10 @@ fn resolve_icloud_container(name: &str, bundle_override: Option<&str>) -> (Strin
     let (container, default_bundle) = match name.trim().to_ascii_lowercase().as_str() {
         "messages" | "imessage" => ("com.apple.messages.cloud", "com.apple.imagent"),
         "photos" => ("com.apple.photos.cloud", "com.apple.cloudphotod"),
-        "keychain" | "ckks" | "pcs" => ("com.apple.security.keychain", "com.apple.security.cuttlefish"),
+        "keychain" | "ckks" | "pcs" => (
+            "com.apple.security.keychain",
+            "com.apple.security.cuttlefish",
+        ),
         "notes" => ("com.apple.Notes", "com.apple.Notes"),
         "reminders" => ("com.apple.reminders", "com.apple.reminders"),
         "drive" | "clouddocs" | "icloud-drive" => ("com.apple.CloudDocs", "com.apple.cloudd"),
@@ -3243,7 +4061,10 @@ fn cmd_icloud_zones(dir: &Path, container_arg: &str, bundle_override: Option<&st
     let ani_data = ani.get_data()?;
     ck.ck_app_init(&mme_token, &ani_data)?;
     let zones = ck.list_zones(&mut *ani)?;
-    println!("container={container} bundle={bundle_id} zones ({}):", zones.len());
+    println!(
+        "container={container} bundle={bundle_id} zones ({}):",
+        zones.len()
+    );
     for z in zones {
         println!("  - {z}");
     }
@@ -3296,24 +4117,27 @@ fn cmd_icloud_keychain(
                     "zone": zone,
                     "record_count": records.len(),
                     "record_types": type_counts,
-                    "note": "pass --tlk-hex <64-hex> (or IMSG_CKKS_TLK_HEX) to unwrap CKKS keys and decrypt item metadata"
+                    "note": "set IMSG_CKKS_TLK_HEX or pass --tlk-file <0600-path> to unwrap CKKS keys and decrypt item metadata"
                 }))
                 .unwrap()
             );
         } else {
-            println!("zone={zone}: fetched {} encrypted CKKS record(s)", records.len());
+            println!(
+                "zone={zone}: fetched {} encrypted CKKS record(s)",
+                records.len()
+            );
             for (ty, count) in type_counts {
                 println!("  {ty}: {count}");
             }
             println!(
-                "Pass --tlk-hex <64-hex> (or IMSG_CKKS_TLK_HEX) to unwrap the CKKS hierarchy and list decrypted metadata."
+                "Set IMSG_CKKS_TLK_HEX or pass --tlk-file <0600-path> to unwrap the CKKS hierarchy and list decrypted metadata."
             );
         }
         return Ok(());
     };
 
     let tlk_bytes = hex::decode(tlk_raw.trim())
-        .map_err(|e| IMessageError::Crypto(format!("invalid --tlk-hex: {e}")))?;
+        .map_err(|e| IMessageError::Crypto(format!("invalid CKKS TLK hex: {e}")))?;
     if tlk_bytes.len() != 32 && tlk_bytes.len() != 64 {
         return Err(IMessageError::Crypto(format!(
             "CKKS TLK must be 32 or 64 bytes (got {} bytes)",
@@ -3471,21 +4295,16 @@ fn cmd_kt_inspect(dir: &Path, uri: &str) -> Result<()> {
     let targets = bundle
         .messenger
         .query_devices(&[uri.to_string()], &signer)?;
-    let rows: Vec<_> = targets
-        .iter()
-        .map(|t| {
-            json!({
-                "participant": t.participant,
-                "push_token_hex": hex::encode(&t.push_token),
-                "has_ngm": t.ngm.is_some(),
-                "has_tetra_pq3": t.tetra.is_some(),
-                "tetra_version": t.tetra.as_ref().map(|x| x.tetra_version),
-                "linked_uris": t.linked_uris,
-                "kt_version": t.capabilities.kt_version,
-            })
-        })
-        .collect();
-    println!("{}", serde_json::to_string_pretty(&rows).unwrap());
+    let rows: Vec<_> = targets.iter().map(kt_inspect_row).collect();
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "kt_verified": serde_json::Value::Null,
+            "kt_status": "unverified: Key Transparency is library-only and is not enforced on peer keys",
+            "devices": rows,
+        }))
+        .unwrap()
+    );
     Ok(())
 }
 
@@ -3563,10 +4382,9 @@ fn cmd_focus_encode(
         Some(kh) => {
             let kb = hex::decode(kh.trim())
                 .map_err(|e| IMessageError::Crypto(format!("invalid --key-hex: {e}")))?;
-            let key: [u8; 32] = kb
-                .as_slice()
-                .try_into()
-                .map_err(|_| IMessageError::Crypto("StatusKit key must be 32 bytes (64 hex)".into()))?;
+            let key: [u8; 32] = kb.as_slice().try_into().map_err(|_| {
+                IMessageError::Crypto("StatusKit key must be 32 bytes (64 hex)".into())
+            })?;
             statuskit::StatusChannelKey {
                 channel_id: channel_id.to_string(),
                 key,
@@ -3610,7 +4428,11 @@ fn cmd_focus_encode(
 
 /// Extract the first positional argument after `start_idx`, skipping known
 /// `--flag <value>` pairs so options work in any position.
-fn first_positional_after(args: &[String], start_idx: usize, value_flags: &[&str]) -> Option<String> {
+fn first_positional_after(
+    args: &[String],
+    start_idx: usize,
+    value_flags: &[&str],
+) -> Option<String> {
     let mut i = start_idx;
     while i < args.len() {
         let cur = args[i].as_str();
@@ -3666,24 +4488,36 @@ fn print_help(dir: &Path) {
     eprintln!("  doctor                             Check local certs, keys, and setup readiness");
     eprintln!("  verify [--baa-only] [--loopback] [--baa-cmd CMD | --baa-url URL]");
     eprintln!("                                     Live-verify BAA signer, IDS reachability, and delivery");
-    eprintln!("  status                             Show local session, ADI, certs, and store status");
+    eprintln!(
+        "  status                             Show local session, ADI, certs, and store status"
+    );
     eprintln!();
     eprintln!("Authentication & registration:");
     eprintln!("  provision                          One-time ClearADI provisioning");
-    eprintln!("  login                              GrandSlam + MME login (prompts or reads env vars)");
+    eprintln!(
+        "  login                              GrandSlam + MME login (prompts or reads env vars)"
+    );
     eprintln!("  twofa <code>                       Submit 6-digit 2FA code");
+    eprintln!("  approve <action>                   Write a single-use 0600 approval file (interactive TTY only)");
     eprintln!("  auth-cert [--force]                Mint and save an Apple IDS auth cert (authenticateDS)");
-    eprintln!("  enroll-push [--force]              Enroll APNs push cert via Albert and fetch token");
+    eprintln!(
+        "  enroll-push [--force]              Enroll APNs push cert via Albert and fetch token"
+    );
     eprintln!("  import-push <cert> <key> [--connect] Import APNs push cert+key (PEM/DER) and optionally fetch token");
-    eprintln!("  register [--handle <uri>] [--baa-url URL [--baa-token TOK] | --baa-cmd CMD] [--force] [--skip-verify]");
+    eprintln!("  register [--handle <uri>] [--baa-url URL [--baa-token-file PATH] | --baa-cmd CMD] [--force] [--skip-verify]");
+    eprintln!("                                     BAA bearer token: IMSG_BAA_TOKEN or --baa-token-file (never --baa-token)");
     eprintln!("                                     Register com.apple.madrid with persistent NGM/PQ3 identity (verifies reachability)");
-    eprintln!("  handles                            List verified/candidate IDS account handles (signed)");
+    eprintln!(
+        "  handles                            List verified/candidate IDS account handles (signed)"
+    );
     eprintln!();
     eprintln!("Messaging & APNs courier:");
     eprintln!("  query  <handle>                    Resolve peer IDS devices and capabilities");
     eprintln!("  send   <h1[,h2]> [opts] <text>     Send iMessage (--reply-to GUID --subject S --effect E --text-effect E --bold --italic --url-preview URL --group-id ID --retry-5032 --wait N)");
     eprintln!("  send-file <h1[,h2]> <path> [--caption TEXT] [--group-id ID] [--verify-download] [--wait N]");
-    eprintln!("                                     Upload attachment via MMCS (c=150) and send over PQ3");
+    eprintln!(
+        "                                     Upload attachment via MMCS (c=150) and send over PQ3"
+    );
     eprintln!("  group-rename <h1,h2> [--group-id ID] [--wait N] <name>");
     eprintln!("                                     Rename a group chat (c=190)");
     eprintln!("  group-participants <old_csv> <new_csv> [--group-id ID] [--version N] [--name N] [--wait N]");
@@ -3704,29 +4538,50 @@ fn print_help(dir: &Path) {
     eprintln!("  chats                              List locally stored conversations");
     eprintln!("  history <chat_id>                  Show stored messages for a conversation");
     eprintln!("  zones                              List live CloudKit zones and account policy");
-    eprintln!("  read   [--out FILE]                Sync Messages-in-iCloud backlog into store + JSONL");
-    eprintln!("  attachment <rec> --out FILE        Download and decrypt a Messages-in-iCloud attachment");
+    eprintln!(
+        "  read   [--out FILE]                Sync Messages-in-iCloud backlog into store + JSONL"
+    );
+    eprintln!(
+        "  attachment <rec> --out FILE        Download and decrypt a Messages-in-iCloud attachment"
+    );
     eprintln!("  poll   [--interval N] [--out FILE] Follow new Messages-in-iCloud records");
-    eprintln!("  photos [--deleted]                 List iCloud Photos records (or Recently Deleted)");
+    eprintln!(
+        "  photos [--deleted]                 List iCloud Photos records (or Recently Deleted)"
+    );
     eprintln!();
     eprintln!("Anisette, iCloud Keychain, Key Transparency & StatusKit:");
-    eprintln!("  anisette [--v3]                    Print fresh local ClearADI Anisette headers as JSON");
-    eprintln!("  icloud services [--json]           List enabled iCloud dataclasses and account policy");
+    eprintln!(
+        "  anisette [--v3]                    Print fresh local ClearADI Anisette headers as JSON"
+    );
+    eprintln!(
+        "  icloud services [--json]           List enabled iCloud dataclasses and account policy"
+    );
     eprintln!("  icloud zones [--container NAME] [--bundle ID]");
     eprintln!("                                     List CloudKit zones (messages|photos|keychain|notes|reminders|drive|<id>)");
-    eprintln!("  icloud keychain [--zone ZONE] [--tlk-hex HEX] [--pcs-only] [--json]");
+    eprintln!("  icloud keychain [--zone ZONE] [--tlk-file PATH] [--pcs-only] [--json]");
     eprintln!("                                     List/decrypt CKKS Keychain metadata & PCS service keys");
+    eprintln!("                                     TLK: IMSG_CKKS_TLK_HEX or --tlk-file (never --tlk-hex)");
     eprintln!("  icloud recovery-key <generate | normalize KEY>");
     eprintln!("                                     Generate or validate a 28-char Apple Recovery Key (offline)");
-    eprintln!("  icloud photos [--deleted]          List iCloud Photos records (alias for `imsg photos`)");
-    eprintln!("  kt inspect <handle>                Inspect peer device Key Transparency & PQ3 metadata");
+    eprintln!(
+        "  icloud photos [--deleted]          List iCloud Photos records (alias for `imsg photos`)"
+    );
+    eprintln!(
+        "  kt inspect <handle>                Inspect peer device KT/PQ3 metadata (KT unverified)"
+    );
     eprintln!("  kt verify-vrf --pubkey HEX (--alpha STR | --alpha-hex HEX) --proof HEX [--suite ell2|tai]");
-    eprintln!("                                     Verify an RFC 9381 Ed25519 ECVRF proof (offline)");
+    eprintln!(
+        "                                     Verify an RFC 9381 Ed25519 ECVRF proof (offline)"
+    );
     eprintln!("  kt gossip-decode <hex|base64>      Decode a KtGossipData wire blob (offline)");
     eprintln!("  focus encode <--available|--dnd> [--mode ID] [--expires SECS] [--channel ID] [--key-hex HEX]");
-    eprintln!("                                     Seal a StatusKit Focus availability update (offline)");
+    eprintln!(
+        "                                     Seal a StatusKit Focus availability update (offline)"
+    );
     eprintln!("  focus decode --channel ID --key-hex HEX <hex|base64>");
-    eprintln!("                                     Decrypt and parse a StatusKit Focus update (offline)");
+    eprintln!(
+        "                                     Decrypt and parse a StatusKit Focus update (offline)"
+    );
 }
 
 fn main() {
@@ -3742,10 +4597,39 @@ fn main() {
             std::process::exit(1);
         }
     };
-    if matches!(args.get(1).map(String::as_str), None | Some("--help" | "-h" | "help")) {
+    if matches!(
+        args.get(1).map(String::as_str),
+        None | Some("--help" | "-h" | "help")
+    ) {
         print_help(&dir);
         return;
     }
+    if let Err(e) = reject_baa_token_argv(&args) {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+    if let Err(e) = reject_tlk_hex_argv(&args) {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+    let resolved_baa_token = match resolve_baa_token(&args) {
+        Ok(token) => token,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+    };
+    let _state_lock = if command_needs_state_lock(args[1].as_str()) {
+        match StateDirLock::acquire(&dir) {
+            Ok(lock) => Some(lock),
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
     let _ = LocalStore::open(&dir);
 
     let result: Result<i32> = match args[1].as_str() {
@@ -3756,8 +4640,7 @@ fn main() {
             let baa_url = flag_value(&args, "--baa-url")
                 .or_else(|| std::env::var("IMSG_BAA_URL").ok())
                 .or(cfg.baa_url);
-            let baa_token = flag_value(&args, "--baa-token")
-                .or_else(|| std::env::var("IMSG_BAA_TOKEN").ok());
+            let baa_token = resolved_baa_token.clone();
             let baa_cmd = flag_value(&args, "--baa-cmd")
                 .or_else(|| std::env::var("IMSG_BAA_CMD").ok())
                 .or(cfg.baa_cmd);
@@ -3774,6 +4657,13 @@ fn main() {
             .map(|_| 0)
         }
         "provision" => cmd_provision(&dir).map(|_| 0),
+        "approve" => match args.get(2) {
+            Some(action) => cmd_approve(&dir, action).map(|_| 0),
+            None => Err(IMessageError::Auth(
+                "usage: imsg approve <relogin|register-force|register-slot-override|reseed-ledger>"
+                    .into(),
+            )),
+        },
         "login" => cmd_login(&dir),
         "twofa" => match args.get(2) {
             Some(code) => cmd_twofa(&dir, code).map(|_| 0),
@@ -3807,8 +4697,7 @@ fn main() {
                 let baa_url = flag_value(&args, "--baa-url")
                     .or_else(|| std::env::var("IMSG_BAA_URL").ok())
                     .or(cfg.baa_url);
-                let baa_token = flag_value(&args, "--baa-token")
-                    .or_else(|| std::env::var("IMSG_BAA_TOKEN").ok());
+                let baa_token = resolved_baa_token.clone();
                 let baa_cmd = flag_value(&args, "--baa-cmd")
                     .or_else(|| std::env::var("IMSG_BAA_CMD").ok())
                     .or(cfg.baa_cmd);
@@ -3822,11 +4711,12 @@ fn main() {
                     baa_cmd.as_deref(),
                     force,
                     skip_verify,
+                    force,
                 )
                 .map(|_| 0)
             }
             None => Err(IMessageError::Ids(
-                "usage: imsg register --handle <uri> [--baa-url URL [--baa-token TOK] | --baa-cmd CMD] [--force]".into(),
+                "usage: imsg register --handle <uri> [--baa-url URL [--baa-token-file PATH] | --baa-cmd CMD] [--force]".into(),
             )),
         },
         "zones" => cmd_zones(&dir).map(|_| 0),
@@ -4147,8 +5037,7 @@ fn main() {
                 baa_url: flag_value(&args, "--baa-url")
                     .or_else(|| std::env::var("IMSG_BAA_URL").ok())
                     .or(cfg.baa_url),
-                baa_token: flag_value(&args, "--baa-token")
-                    .or_else(|| std::env::var("IMSG_BAA_TOKEN").ok()),
+                baa_token: resolved_baa_token.clone(),
                 baa_cmd: flag_value(&args, "--baa-cmd")
                     .or_else(|| std::env::var("IMSG_BAA_CMD").ok())
                     .or(cfg.baa_cmd),
@@ -4179,8 +5068,13 @@ fn main() {
             Some("keychain") => {
                 let zone = flag_value(&args, "--zone")
                     .unwrap_or_else(|| "ProtectedCloudStorage".to_string());
-                let tlk = flag_value(&args, "--tlk-hex")
-                    .or_else(|| std::env::var("IMSG_CKKS_TLK_HEX").ok());
+                let tlk = match resolve_ckks_tlk(&args) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        std::process::exit(1);
+                    }
+                };
                 let pcs_only = args.iter().any(|a| a == "--pcs-only");
                 let as_json = args.iter().any(|a| a == "--json");
                 cmd_icloud_keychain(&dir, &zone, tlk.as_deref(), pcs_only, as_json).map(|_| 0)
@@ -4292,8 +5186,14 @@ mod tests {
 
     #[test]
     fn normalize_handle_adds_expected_prefixes() {
-        assert_eq!(normalize_handle("alice@example.com"), "mailto:alice@example.com");
-        assert_eq!(normalize_handle("mailto:alice@example.com"), "mailto:alice@example.com");
+        assert_eq!(
+            normalize_handle("alice@example.com"),
+            "mailto:alice@example.com"
+        );
+        assert_eq!(
+            normalize_handle("mailto:alice@example.com"),
+            "mailto:alice@example.com"
+        );
         assert_eq!(normalize_handle("+1 (555) 010-2000"), "tel:+15550102000");
         assert_eq!(normalize_handle("tel:+15550102000"), "tel:+15550102000");
     }
@@ -4313,7 +5213,10 @@ mod tests {
         save_config(&tmp, &cfg).unwrap();
         let loaded = load_config(&tmp);
         assert_eq!(loaded.apple_id_email.as_deref(), Some("alice@example.com"));
-        assert_eq!(loaded.default_handle.as_deref(), Some("mailto:alice@example.com"));
+        assert_eq!(
+            loaded.default_handle.as_deref(),
+            Some("mailto:alice@example.com")
+        );
         assert_eq!(
             loaded.baa_cmd.as_deref(),
             Some("ssh mac-mini /usr/local/bin/identityservicesd")
@@ -4405,6 +5308,739 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    fn temp_cli_dir(prefix: &str) -> PathBuf {
+        let mut suffix = [0u8; 6];
+        rand::rngs::OsRng.fill_bytes(&mut suffix);
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", hex::encode(suffix)));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_valid_client_session(dir: &Path) {
+        let body = serde_json::json!({
+            "login": {
+                "dsid": "123456",
+                "adsid": "adsid",
+                "idms_token": "idms",
+                "pet_token": "pet",
+                "session_key": "AQID",
+                "cookie": "cookie",
+                "service_tokens": {},
+                "needs_2fa": false,
+                "identity_token": "identity"
+            },
+            "cloudkit": null
+        });
+        std::fs::write(dir.join("client.json"), serde_json::to_vec(&body).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn baa_token_argv_is_rejected() {
+        let args = vec![
+            "imsg".into(),
+            "register".into(),
+            "--baa-token".into(),
+            "secret".into(),
+        ];
+        let err = resolve_baa_token(&args).unwrap_err().to_string();
+        assert!(err.contains("--baa-token"), "{err}");
+        assert!(err.contains("IMSG_BAA_TOKEN"), "{err}");
+        assert!(err.contains("--baa-token-file"), "{err}");
+    }
+
+    #[test]
+    fn baa_token_file_reads_0600_and_trims_newlines() {
+        let dir = temp_cli_dir("imsg-baa-token-ok");
+        let path = dir.join("token");
+        std::fs::write(&path, b"secret-token\r\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let args = vec![
+            "imsg".into(),
+            "register".into(),
+            "--baa-token-file".into(),
+            path.to_string_lossy().into_owned(),
+        ];
+        let token = resolve_baa_token(&args).unwrap();
+        assert_eq!(token.as_deref(), Some("secret-token"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn baa_token_file_refuses_0644() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = temp_cli_dir("imsg-baa-token-perm");
+        let path = dir.join("token");
+        std::fs::write(&path, b"secret-token\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = read_baa_token_file(&path).unwrap_err().to_string();
+        assert!(err.contains("0600") || err.contains("group/other"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_bytes_0600_sets_private_mode_on_token_files() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = temp_cli_dir("imsg-token-0600");
+        let sync = dir.join("sync_token");
+        let push = dir.join("push_token.bin");
+        save_bytes_0600(&sync, b"sync").unwrap();
+        save_bytes_0600(&push, b"push").unwrap();
+        assert_eq!(
+            std::fs::metadata(&sync).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(&push).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_private_append_enforces_0600() {
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = temp_cli_dir("imsg-append-0600");
+
+        let fresh = dir.join("fresh.jsonl");
+        {
+            let mut f = open_private_append(fresh.to_str().unwrap()).unwrap();
+            f.write_all(b"one\n").unwrap();
+        }
+        assert_eq!(
+            std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let private = dir.join("private.jsonl");
+        std::fs::write(&private, b"existing\n").unwrap();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o600)).unwrap();
+        {
+            let mut f = open_private_append(private.to_str().unwrap()).unwrap();
+            f.write_all(b"more\n").unwrap();
+        }
+        assert_eq!(std::fs::read(&private).unwrap(), b"existing\nmore\n");
+
+        let open_file = dir.join("world.jsonl");
+        std::fs::write(&open_file, b"secret\n").unwrap();
+        std::fs::set_permissions(&open_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = open_private_append(open_file.to_str().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("0600") || err.contains("group/other"), "{err}");
+        assert_eq!(std::fs::read(&open_file).unwrap(), b"secret\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn login_refuses_existing_valid_session() {
+        let dir = temp_cli_dir("imsg-login-session");
+        write_valid_client_session(&dir);
+        AttemptLedger::default().save(&dir).unwrap();
+        let err = guard_fresh_login(&dir).unwrap_err().to_string();
+        assert!(err.contains("already exists"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn login_failure_cooldown_blocks_retry() {
+        let dir = temp_cli_dir("imsg-login-cool");
+        let mut ledger = AttemptLedger::default();
+        ledger.record_login_failure(now_unix_secs());
+        ledger.save(&dir).unwrap();
+        let err = guard_fresh_login(&dir).unwrap_err().to_string();
+        assert!(err.contains("wait"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn register_force_requires_confirmation_env() {
+        let dir = temp_cli_dir("imsg-reg-force");
+        let err = guard_register_attempt(&dir, true).unwrap_err().to_string();
+        assert!(
+            err.contains("approval")
+                || err.contains("force")
+                || err.contains("IMSG_CONFIRM_FORCE_REGISTER"),
+            "{err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn register_failure_cooldown_blocks_retry() {
+        let dir = temp_cli_dir("imsg-reg-cool");
+        let mut ledger = AttemptLedger::default();
+        ledger.record_register_failure(now_unix_secs());
+        ledger.save(&dir).unwrap();
+        let err = guard_register_attempt(&dir, false).unwrap_err().to_string();
+        assert!(err.contains("wait"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn register_serial_slot_cap_is_enforced() {
+        let dir = temp_cli_dir("imsg-reg-cap");
+        let mut ledger = AttemptLedger::default();
+        for i in 0..imsg::store::REGISTER_SERIAL_ATTEMPT_CAP {
+            ledger.record_register_attempt("default", 1_000 + i as u64);
+        }
+        ledger.save(&dir).unwrap();
+        let err = guard_register_attempt(&dir, false).unwrap_err().to_string();
+        assert!(err.contains("attempt cap"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_pending_2fa_session(dir: &Path) {
+        let body = serde_json::json!({
+            "login": {
+                "dsid": "123456",
+                "adsid": "adsid",
+                "idms_token": "idms",
+                "pet_token": "pet",
+                "session_key": "AQID",
+                "cookie": "cookie",
+                "service_tokens": {},
+                "needs_2fa": true,
+                "identity_token": "identity"
+            },
+            "cloudkit": null
+        });
+        std::fs::write(dir.join("client.json"), serde_json::to_vec(&body).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn twofa_requires_pending_session_and_login_breaker() {
+        let dir = temp_cli_dir("imsg-twofa-guard");
+        let err = guard_twofa_login(&dir).unwrap_err().to_string();
+        assert!(
+            err.contains("2FA") || err.contains("pending") || err.contains("twofa"),
+            "{err}"
+        );
+
+        write_pending_2fa_session(&dir);
+        AttemptLedger::default().save(&dir).unwrap();
+        guard_twofa_login(&dir).expect("pending 2FA continuation must be allowed");
+
+        let mut cooling = AttemptLedger::default();
+        cooling.record_login_failure(now_unix_secs());
+        cooling.save(&dir).unwrap();
+        let err = guard_twofa_login(&dir).unwrap_err().to_string();
+        assert!(err.contains("wait"), "{err}");
+
+        write_valid_client_session(&dir);
+        AttemptLedger::default().save(&dir).unwrap();
+        let err = guard_twofa_login(&dir).unwrap_err().to_string();
+        assert!(
+            err.contains("already") || err.contains("2FA") || err.contains("pending"),
+            "{err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn initialized_state_fails_closed_when_ledger_is_missing() {
+        let dir = temp_cli_dir("imsg-ledger-fail-closed");
+        write_valid_client_session(&dir);
+        let err = guard_fresh_login(&dir).unwrap_err().to_string();
+        assert!(
+            err.contains("ledger") || err.contains("missing"),
+            "missing ledger after login must refuse: {err}"
+        );
+        let err = guard_register_attempt(&dir, false).unwrap_err().to_string();
+        assert!(
+            err.contains("ledger") || err.contains("missing"),
+            "missing ledger after login must refuse register: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reusable_environment_overrides_are_ignored() {
+        let err = refuse_retired_override_values(true, true, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no longer honored"), "{err}");
+        assert!(err.contains("imsg approve"), "{err}");
+        refuse_retired_override_values(false, false, false).unwrap();
+
+        let dir = temp_cli_dir("imsg-approval-relogin");
+        write_valid_client_session(&dir);
+        AttemptLedger::default().save(&dir).unwrap();
+        let err = guard_fresh_login(&dir).unwrap_err().to_string();
+        assert!(
+            err.contains("already exists") || err.contains("approval"),
+            "{err}"
+        );
+
+        write_approval_fixture(&dir, ApprovalAction::Relogin, "default");
+        guard_fresh_login(&dir).expect("single-use relogin approval must be accepted once");
+        let err = guard_fresh_login(&dir).unwrap_err().to_string();
+        assert!(
+            err.contains("already exists") || err.contains("approval"),
+            "consumed approval must not be reusable: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn register_force_requires_single_use_approval_file() {
+        let dir = temp_cli_dir("imsg-reg-force-approval");
+        let err = guard_register_attempt(&dir, true).unwrap_err().to_string();
+        assert!(err.contains("approval") || err.contains("force"), "{err}");
+        write_approval_fixture(&dir, ApprovalAction::RegisterForce, "default");
+        guard_register_attempt(&dir, true).expect("single-use force approval must be accepted");
+        let err = guard_register_attempt(&dir, true).unwrap_err().to_string();
+        assert!(
+            err.contains("approval") || err.contains("force"),
+            "consumed force approval must not be reusable: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn listen_auto_renew_never_calls_cmd_register_with_force() {
+        let src = include_str!("imsg.rs");
+        let listen = src
+            .split("fn cmd_listen(")
+            .nth(1)
+            .expect("cmd_listen must exist")
+            .split("\nfn ")
+            .next()
+            .unwrap();
+        assert!(
+            !listen.contains("cmd_register(") && !listen.contains("register_force"),
+            "listen --auto-renew must use a dedicated renewal path, never cmd_register"
+        );
+        assert!(
+            listen.contains("run_listen_auto_renew"),
+            "listen --auto-renew must call the dedicated renewal function"
+        );
+        let renew = src
+            .split("impl Registrar for ProductionRegistrar")
+            .nth(1)
+            .expect("ProductionRegistrar must exist")
+            .split("fn register_force(")
+            .next()
+            .unwrap();
+        assert!(
+            renew.contains("force: false") && renew.contains("renewal: true"),
+            "auto-renew must perform a non-force renewal"
+        );
+        assert!(
+            !renew.contains("force: true") && !renew.contains("operator_force: true"),
+            "auto-renew must never take the force or operator-force path"
+        );
+        assert!(
+            !renew.contains("cmd_register(") && !renew.contains("register_force"),
+            "auto-renew must never call cmd_register"
+        );
+        let dir = temp_cli_dir("imsg-renew-no-cert");
+        AttemptLedger::default().save(&dir).unwrap();
+        let err = cmd_renew_registration(&dir, "mailto:a@example.com", None, None, None, true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("fresh registration") || err.contains("ids_cert"),
+            "{err}"
+        );
+        let ledger = AttemptLedger::load(&dir).unwrap();
+        assert!(
+            !ledger.register.renew_attempts_by_serial.is_empty(),
+            "refused renewal must be recorded"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[derive(Clone, Copy)]
+    enum StubRenewal {
+        Succeed,
+        Fail,
+        RefreshRequired,
+    }
+
+    struct StubRegistrar {
+        mode: StubRenewal,
+        renew_calls: usize,
+        force_calls: usize,
+        refresh_followups: usize,
+    }
+
+    impl Registrar for StubRegistrar {
+        fn renew(&mut self, _req: &RenewRequest<'_>) -> Result<RenewalSignal> {
+            self.renew_calls += 1;
+            match self.mode {
+                StubRenewal::Succeed => Ok(RenewalSignal::Done),
+                StubRenewal::Fail => Err(IMessageError::Ids("stub renewal failed".into())),
+                StubRenewal::RefreshRequired => {
+                    if self.refresh_followups == 0 {
+                        self.refresh_followups += 1;
+                        Ok(RenewalSignal::RefreshRequired)
+                    } else {
+                        Ok(RenewalSignal::Done)
+                    }
+                }
+            }
+        }
+
+        fn register_force(&mut self, _req: &RenewRequest<'_>) -> Result<()> {
+            self.force_calls += 1;
+            panic!("listen auto-renew must never enter register_force");
+        }
+    }
+
+    fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        if body.len() < 128 {
+            out.push(body.len() as u8);
+        } else {
+            out.push(0x81);
+            out.push(body.len() as u8);
+        }
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn utc_time(unix: u64) -> Vec<u8> {
+        // Minimal UTC conversion for synthetic test certificates.
+        let days = unix / 86_400;
+        let tod = unix % 86_400;
+        let hour = tod / 3600;
+        let min = (tod % 3600) / 60;
+        let sec = tod % 60;
+        let mut year = 1970u64;
+        let mut remaining = days;
+        loop {
+            let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+            let year_days = if leap { 366 } else { 365 };
+            if remaining < year_days {
+                break;
+            }
+            remaining -= year_days;
+            year += 1;
+        }
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        let month_days = [
+            31,
+            if leap { 29 } else { 28 },
+            31,
+            30,
+            31,
+            30,
+            31,
+            31,
+            30,
+            31,
+            30,
+            31,
+        ];
+        let mut month = 1u64;
+        for dim in month_days {
+            if remaining < dim {
+                break;
+            }
+            remaining -= dim;
+            month += 1;
+        }
+        let day = remaining + 1;
+        format!(
+            "{:02}{:02}{:02}{:02}{:02}{:02}Z",
+            year % 100,
+            month,
+            day,
+            hour,
+            min,
+            sec
+        )
+        .into_bytes()
+    }
+
+    fn synthetic_cert(not_after: u64) -> Vec<u8> {
+        let not_before = not_after.saturating_sub(90 * 86_400);
+        let mut validity_body = der_tlv(0x17, &utc_time(not_before));
+        validity_body.extend(der_tlv(0x17, &utc_time(not_after)));
+        let validity = der_tlv(0x30, &validity_body);
+        let mut tbs_body = der_tlv(0xa0, &der_tlv(0x02, &[0x02]));
+        tbs_body.extend(der_tlv(0x02, &[0x01]));
+        tbs_body.extend(der_tlv(0x30, &[]));
+        tbs_body.extend(der_tlv(0x30, &[]));
+        tbs_body.extend(validity);
+        der_tlv(0x30, &der_tlv(0x30, &tbs_body))
+    }
+
+    fn auto_renew_opts() -> ListenOptions {
+        ListenOptions {
+            poll_secs: 1,
+            duration_secs: Some(1),
+            auto_renew: true,
+            baa_url: None,
+            baa_token: None,
+            baa_cmd: None,
+            download_attachments_dir: None,
+        }
+    }
+
+    fn prepare_renew_dir(prefix: &str, cert: Option<&[u8]>, schedule_due: bool) -> PathBuf {
+        let dir = temp_cli_dir(prefix);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        AttemptLedger::default().save(&dir).unwrap();
+        if let Some(cert) = cert {
+            std::fs::write(dir.join("ids_cert.der"), cert).unwrap();
+        }
+        let mut store = LocalStore::open(&dir).unwrap();
+        let now = now_unix_secs();
+        let renew_at = if schedule_due {
+            now.saturating_sub(1)
+        } else {
+            now + 86_400
+        };
+        store.set_registration_schedule(now.saturating_sub(10), renew_at);
+        store.save().unwrap();
+        dir
+    }
+
+    fn drive_auto_renew(
+        dir: &Path,
+        stub: &mut StubRegistrar,
+        refresh_required: bool,
+    ) -> (AutoRenewStep, bool) {
+        let store = LocalStore::open(dir).unwrap();
+        let opts = auto_renew_opts();
+        let mut stopped = false;
+        let step = run_listen_auto_renew(
+            dir,
+            "mailto:a@example.com",
+            &opts,
+            &store,
+            stub,
+            refresh_required,
+            &mut stopped,
+        )
+        .unwrap();
+        assert_eq!(stub.force_calls, 0, "register_force must never be entered");
+        (step, stopped)
+    }
+
+    #[test]
+    fn listen_auto_renew_runtime_never_enters_force() {
+        let now = now_unix_secs();
+
+        // a. cert inside the 7-day window renews once and records the ledger slot.
+        let inside = synthetic_cert(now + 2 * 86_400);
+        let (_, na) = cert_validity_unix(&inside).expect("synthetic cert parses");
+        assert!(na <= now + 7 * 86_400, "fixture must be inside the window");
+        let dir = prepare_renew_dir("imsg-renew-inside", Some(&inside), true);
+        let mut stub = StubRegistrar {
+            mode: StubRenewal::Succeed,
+            renew_calls: 0,
+            force_calls: 0,
+            refresh_followups: 0,
+        };
+        let (step, stopped) = drive_auto_renew(&dir, &mut stub, false);
+        assert!(step.renewed && !stopped);
+        assert_eq!(stub.renew_calls, 1);
+        let ledger = AttemptLedger::load(&dir).unwrap();
+        assert_eq!(ledger.register.renew_attempts_by_serial["default"].len(), 1);
+        assert_eq!(ledger.register.attempts_by_serial["default"].len(), 1);
+        assert_eq!(ledger.register.consecutive_failures, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // b. cert outside the window does not call the signer.
+        let outside = synthetic_cert(now + 30 * 86_400);
+        let dir = prepare_renew_dir("imsg-renew-outside", Some(&outside), true);
+        let mut stub = StubRegistrar {
+            mode: StubRenewal::Succeed,
+            renew_calls: 0,
+            force_calls: 0,
+            refresh_followups: 0,
+        };
+        let (step, stopped) = drive_auto_renew(&dir, &mut stub, false);
+        assert!(!step.renewed && stopped);
+        assert_eq!(stub.renew_calls, 0);
+        assert!(step.alert.as_deref().unwrap_or("").contains("renewal_due"));
+        let ledger = AttemptLedger::load(&dir).unwrap();
+        assert!(
+            ledger
+                .register
+                .attempts_by_serial
+                .get("default")
+                .map(Vec::len)
+                .unwrap_or(0)
+                == 0,
+            "outside-window refusal must not consume a slot"
+        );
+        assert!(!ledger.register.renew_attempts_by_serial["default"].is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // c. RegistrationRefreshRequired uses the renew path only.
+        let dir = prepare_renew_dir("imsg-renew-refresh", Some(&outside), false);
+        let mut stub = StubRegistrar {
+            mode: StubRenewal::RefreshRequired,
+            renew_calls: 0,
+            force_calls: 0,
+            refresh_followups: 0,
+        };
+        let (step, stopped) = drive_auto_renew(&dir, &mut stub, true);
+        assert!(step.renewed && !stopped);
+        assert_eq!(stub.renew_calls, 2);
+        assert_eq!(stub.force_calls, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // d. renewal failure stops, records the ledger, and raises renewal_due.
+        let dir = prepare_renew_dir("imsg-renew-fail", Some(&inside), true);
+        let mut stub = StubRegistrar {
+            mode: StubRenewal::Fail,
+            renew_calls: 0,
+            force_calls: 0,
+            refresh_followups: 0,
+        };
+        let (step, stopped) = drive_auto_renew(&dir, &mut stub, false);
+        assert!(!step.renewed && stopped);
+        assert_eq!(stub.renew_calls, 1);
+        assert!(step.alert.as_deref().unwrap_or("").contains("renewal_due"));
+        let ledger = AttemptLedger::load(&dir).unwrap();
+        assert_eq!(ledger.register.consecutive_failures, 1);
+        assert_eq!(
+            ledger.register.attempts_by_serial["default"].len(),
+            1,
+            "signer-contacted renewal failure must keep the reserved slot spent"
+        );
+        let store = LocalStore::open(&dir).unwrap();
+        let mut stopped = true;
+        let blocked = run_listen_auto_renew(
+            &dir,
+            "mailto:a@example.com",
+            &auto_renew_opts(),
+            &store,
+            &mut stub,
+            false,
+            &mut stopped,
+        )
+        .unwrap();
+        assert!(!blocked.renewed);
+        assert_eq!(stub.renew_calls, 1, "stopped auto-renew must not retry");
+        assert_eq!(stub.force_calls, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // e. missing cert is refused, recorded, and alerted without force.
+        let dir = prepare_renew_dir("imsg-renew-missing", None, true);
+        let mut stub = StubRegistrar {
+            mode: StubRenewal::Succeed,
+            renew_calls: 0,
+            force_calls: 0,
+            refresh_followups: 0,
+        };
+        let (step, stopped) = drive_auto_renew(&dir, &mut stub, false);
+        assert!(!step.renewed && stopped);
+        assert_eq!(stub.renew_calls, 0);
+        assert!(step.alert.as_deref().unwrap_or("").contains("renewal_due"));
+        let ledger = AttemptLedger::load(&dir).unwrap();
+        assert!(!ledger.register.renew_attempts_by_serial["default"].is_empty());
+        assert_eq!(
+            ledger
+                .register
+                .attempts_by_serial
+                .get("default")
+                .map(Vec::len)
+                .unwrap_or(0),
+            0,
+            "missing-cert refusal must not consume a slot"
+        );
+        assert_eq!(ledger.register.consecutive_failures, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // f. cooldown refusal happens before the signer and does not consume a slot.
+        let dir = prepare_renew_dir("imsg-renew-cooldown", Some(&inside), true);
+        let mut ledger = AttemptLedger::load(&dir).unwrap();
+        ledger.record_register_failure(now);
+        ledger.save(&dir).unwrap();
+        let mut stub = StubRegistrar {
+            mode: StubRenewal::Succeed,
+            renew_calls: 0,
+            force_calls: 0,
+            refresh_followups: 0,
+        };
+        let (step, stopped) = drive_auto_renew(&dir, &mut stub, false);
+        assert!(!step.renewed && stopped);
+        assert_eq!(stub.renew_calls, 0);
+        let ledger = AttemptLedger::load(&dir).unwrap();
+        assert_eq!(
+            ledger
+                .register
+                .attempts_by_serial
+                .get("default")
+                .map(Vec::len)
+                .unwrap_or(0),
+            0,
+            "cooldown refusal must not consume a slot"
+        );
+        assert!(!ledger.register.renew_attempts_by_serial["default"].is_empty());
+        assert_eq!(stub.force_calls, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_approval_fixture(dir: &Path, action: ApprovalAction, serial: &str) {
+        let record = serde_json::json!({
+            "action": action.as_str(),
+            "serial": serial,
+            "expires_at_s": now_unix_secs().saturating_add(600),
+        });
+        let path = dir.join(format!("approval-{}.json", action.as_str()));
+        std::fs::write(&path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
+    #[test]
+    fn setup_relogin_approval_requires_a_terminal() {
+        let dir = temp_cli_dir("imsg-setup-approval-tty");
+        let err = mint_setup_relogin_approval(&dir, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("imsg approve relogin"), "{err}");
+        assert!(
+            !dir.join("approval-relogin.json").exists(),
+            "non-terminal setup must not mint an approval file"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn approval_file_write_requires_a_terminal() {
+        use std::io::IsTerminal;
+        let dir = temp_cli_dir("imsg-approval-write-tty");
+        if !std::io::stdin().is_terminal() {
+            let err = write_operator_approval(&dir, ApprovalAction::RegisterForce, "default")
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("imsg approve"), "{err}");
+            assert!(
+                !dir.join("approval-register-force.json").exists(),
+                "non-terminal stdin must not mint an approval file"
+            );
+        }
+        if !std::io::stdin().is_terminal() {
+            let err = cmd_approve(&dir, "relogin").unwrap_err().to_string();
+            assert!(err.contains("imsg approve"), "{err}");
+            assert!(!dir.join("approval-relogin.json").exists());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn resolve_icloud_container_maps_known_aliases_and_custom_ids() {
         assert_eq!(
@@ -4447,14 +6083,32 @@ mod tests {
 
     #[test]
     fn first_positional_after_accepts_flags_before_or_after_blob() {
-        let a: Vec<String> = ["imsg", "focus", "decode", "--channel", "CH1", "--key-hex", "AA", "BLOB"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        let b: Vec<String> = ["imsg", "focus", "decode", "BLOB", "--channel", "CH1", "--key-hex", "AA"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
+        let a: Vec<String> = [
+            "imsg",
+            "focus",
+            "decode",
+            "--channel",
+            "CH1",
+            "--key-hex",
+            "AA",
+            "BLOB",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let b: Vec<String> = [
+            "imsg",
+            "focus",
+            "decode",
+            "BLOB",
+            "--channel",
+            "CH1",
+            "--key-hex",
+            "AA",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
         assert_eq!(
             first_positional_after(&a, 3, &["--channel", "--key-hex"]).as_deref(),
             Some("BLOB")
@@ -4463,5 +6117,87 @@ mod tests {
             first_positional_after(&b, 3, &["--channel", "--key-hex"]).as_deref(),
             Some("BLOB")
         );
+    }
+
+    #[test]
+    fn tlk_hex_argv_is_rejected() {
+        let args = vec![
+            "imsg".into(),
+            "icloud".into(),
+            "keychain".into(),
+            "--tlk-hex".into(),
+            "aa".repeat(32),
+        ];
+        let err = resolve_ckks_tlk(&args).unwrap_err().to_string();
+        assert!(err.contains("--tlk-hex"), "{err}");
+        assert!(err.contains("IMSG_CKKS_TLK_HEX"), "{err}");
+        assert!(err.contains("--tlk-file"), "{err}");
+    }
+
+    #[test]
+    fn tlk_file_reads_0600_and_trims_newlines() {
+        let dir = temp_cli_dir("imsg-tlk-ok");
+        let path = dir.join("tlk");
+        std::fs::write(&path, b"abcd\r\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let args = vec![
+            "imsg".into(),
+            "icloud".into(),
+            "keychain".into(),
+            "--tlk-file".into(),
+            path.to_string_lossy().into_owned(),
+        ];
+        let tlk = resolve_ckks_tlk(&args).unwrap();
+        assert_eq!(tlk.as_deref(), Some("abcd"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tlk_file_refuses_0644() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = temp_cli_dir("imsg-tlk-perm");
+        let path = dir.join("tlk");
+        std::fs::write(&path, b"abcd\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = read_private_secret_file(&path, "--tlk-file")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("0600") || err.contains("group/other"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kt_inspect_redacts_push_token_and_stays_unverified() {
+        let target = imsg::messages::DeviceTarget {
+            participant: "mailto:peer@example.com".into(),
+            push_token: vec![0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99],
+            session_token: vec![],
+            identity: imsg::messages::IdsPublicIdentity {
+                ec_public: vec![0x04; 65],
+                rsa_public_der: vec![0x30; 8],
+            },
+            ngm: None,
+            tetra: None,
+            capabilities: imsg::messages::PeerCapabilities {
+                kt_version: Some(5),
+                ..Default::default()
+            },
+            linked_uris: vec![],
+        };
+        let row = kt_inspect_row(&target);
+        let token = row["push_token_hex"].as_str().unwrap();
+        assert!(token.starts_with("11223344"), "{token}");
+        assert!(token.contains("<redacted>"), "{token}");
+        assert!(!token.contains("5566778899"), "{token}");
+        assert!(row["kt_verified"].is_null());
+        let status = row["kt_status"].as_str().unwrap();
+        assert!(status.contains("unverified"), "{status}");
+        assert!(!status.to_ascii_lowercase().contains("verified: true"));
+        assert_eq!(redact_push_token_hex(&[0xaa, 0xbb]), "<redacted>");
     }
 }

@@ -6,7 +6,7 @@ Production deployment templates for running `imsg listen` and `clearadi-server` 
 
 - `Dockerfile`: Multi-stage Debian-slim image bundling both `/usr/local/bin/imsg` and `/usr/local/bin/clearadi-server`, running as unprivileged user `imsg` with `IMSG_STATE_DIR=/var/lib/imsg/state`.
 - `imsg-listen.service`: Hardened `systemd` unit (`ProtectSystem=strict`, `NoNewPrivileges=true`, `UMask=0077`) for Linux servers and Raspberry Pis.
-- `com.ehmo.imsg.plist`: macOS `launchd` UserAgent with automatic restart throttling.
+- `com.ehmo.imsg.plist`: macOS `launchd` UserAgent with automatic restart throttling. Logs go to the per-user directory `~/Library/Logs/imsg/` (create it with mode `0700`). `launchd` does not expand `~`, so replace `YOUR_USERNAME` in the plist with the account name. Do not write daemon logs under `/tmp`.
 
 ## Docker Quick Start
 
@@ -27,4 +27,13 @@ docker run -d --name imsg-listen --restart unless-stopped \
 
 ## Standalone `clearadi-server` Container
 
-See [`bins/clearadi-server/Dockerfile`](../bins/clearadi-server/Dockerfile) and [`bins/clearadi-server/README.md`](../bins/clearadi-server/README.md) for a dedicated Anisette v1/v3 server container with `/healthz` healthchecks.
+See [`bins/clearadi-server/Dockerfile`](../bins/clearadi-server/Dockerfile) and [`bins/clearadi-server/README.md`](../bins/clearadi-server/README.md) for a dedicated Anisette v1/v3 server container with `/healthz` healthchecks. The image defaults to `CLEARADI_BIND=127.0.0.1:6969`. A non-loopback bind refuses to start unless `CLEARADI_TOKEN` or a `0600` `CLEARADI_TOKEN_FILE` is set.
+
+## macOS launchd logs
+
+```bash
+mkdir -p ~/Library/Logs/imsg
+chmod 0700 ~/Library/Logs/imsg
+# Edit deploy/com.ehmo.imsg.plist: replace YOUR_USERNAME so StandardOutPath /
+# StandardErrorPath point at /Users/<you>/Library/Logs/imsg/*.log
+```

@@ -4,10 +4,14 @@
   macOS launchd UserAgent for running `imsg listen` persistently.
   Install:
     mkdir -p ~/Library/LaunchAgents ~/Library/Logs/imsg ~/.local/share/imsg/downloads
+    chmod 0700 ~/Library/Logs/imsg
     cp deploy/com.ehmo.imsg.plist ~/Library/LaunchAgents/
-    # Edit /usr/local/bin/imsg (or /opt/homebrew/bin/imsg) and $HOME paths if needed.
+    # launchd does not expand ~. Replace YOUR_USERNAME with the account name
+    # so logs land in ~/Library/Logs/imsg/ (mode 0700), never /tmp.
+    # Edit /usr/local/bin/imsg (or /opt/homebrew/bin/imsg) if needed.
     launchctl load -w ~/Library/LaunchAgents/com.ehmo.imsg.plist
 -->
+<!-- YOUR_USERNAME is a template placeholder and must be replaced before this plist is loaded. -->
 <plist version="1.0">
 <dict>
     <key>Label</key>
@@ -39,10 +43,13 @@
     <key>ThrottleInterval</key>
     <integer>15</integer>
 
+    <key>Umask</key>
+    <integer>63</integer>
+
     <key>StandardOutPath</key>
-    <string>/tmp/imsg-listen.out.log</string>
+    <string>/Users/YOUR_USERNAME/Library/Logs/imsg/imsg-listen.out.log</string>
 
     <key>StandardErrorPath</key>
-    <string>/tmp/imsg-listen.err.log</string>
+    <string>/Users/YOUR_USERNAME/Library/Logs/imsg/imsg-listen.err.log</string>
 </dict>
 </plist>

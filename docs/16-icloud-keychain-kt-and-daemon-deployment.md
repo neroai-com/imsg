@@ -68,7 +68,7 @@ imsg icloud recovery-key normalize "ABCD-EFGH-2345-6789-JKLM-NPQR-STUV"
 imsg kt inspect friend@example.com
 ```
 
-Resolves peer devices via `id-query` and prints each device's `push_token_hex`, `has_ngm`, `has_tetra_pq3`, `tetra_version`, `kt_version`, and `linked_uris`.
+Resolves peer devices via `id-query` and prints each device's redacted `push_token_hex` (short prefix plus `<redacted>`), `has_ngm`, `has_tetra_pq3`, `tetra_version`, `kt_version`, and `linked_uris`. Output always includes `"kt_verified": null`. Key Transparency verification is library-only (`src/kt.rs` ECVRF/Merkle helpers) and is **not** enforced on peer keys used for messaging. `imsg kt inspect` does not label any device as verified.
 
 ### Offline RFC 9381 Ed25519 ECVRF Verification
 
@@ -105,7 +105,7 @@ imsg focus decode --channel CH-FOCUS-1 --key-hex "<64-hex>" "<encrypted_b64>"
 Production deployment templates live in [`deploy/`](../deploy/):
 
 - **Linux (`x86_64` & `arm64` / Raspberry Pi):** [`deploy/imsg-listen.service`](../deploy/imsg-listen.service) runs `imsg listen` as an unprivileged `imsg` user with `ProtectSystem=strict`, `NoNewPrivileges=true`, and `UMask=0077`.
-- **macOS:** [`deploy/com.ehmo.imsg.plist`](../deploy/com.ehmo.imsg.plist) runs `imsg listen` as a `launchd` UserAgent with restart throttling.
+- **macOS:** [`deploy/com.ehmo.imsg.plist`](../deploy/com.ehmo.imsg.plist) runs `imsg listen` as a `launchd` UserAgent with restart throttling. Logs are written to `~/Library/Logs/imsg/` (mode `0700`), not `/tmp`. Replace `YOUR_USERNAME` in the plist because `launchd` does not expand `~`.
 - **Docker:** [`deploy/Dockerfile`](../deploy/Dockerfile) builds a Debian-slim image containing both `imsg` and `clearadi-server`.
 
 See [`deploy/README.md`](../deploy/README.md) for copy-paste install commands.

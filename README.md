@@ -120,7 +120,8 @@ Need fresh Apple Anisette headers for **SideStore**, **AltServer**, **`FindMy.py
 # Auto-provision on first startup and listen on 127.0.0.1:6969
 clearadi-server serve
 
-# Require Bearer token authentication when binding non-loopback interfaces
+# Non-loopback binds refuse to start without a Bearer token
+# (CLEARADI_TOKEN or a 0600 CLEARADI_TOKEN_FILE / --token-file; never --token)
 CLEARADI_TOKEN="$(openssl rand -hex 24)" \
   clearadi-server serve --bind 0.0.0.0:6969
 
@@ -164,7 +165,7 @@ IMSG_CKKS_TLK_HEX="<64-hex>" imsg icloud keychain --zone ProtectedCloudStorage -
 imsg icloud recovery-key generate
 imsg icloud recovery-key normalize "ABCD-EFGH-2345-6789-JKLM-NPQR-STUV"
 
-# Key Transparency: live peer inspection, offline RFC 9381 ECVRF verify, and KtGossipData decode
+# Key Transparency: live peer inspection (KT unverified; library-only), offline RFC 9381 ECVRF verify, and KtGossipData decode
 imsg kt inspect friend@example.com
 imsg kt verify-vrf --pubkey "<64-hex>" --alpha "mailto:friend@example.com" --proof "<160-hex>" --suite ell2
 imsg kt gossip-decode "<hex-or-base64>"
@@ -282,7 +283,7 @@ Each section documents one Apple service with binary locations, symbols, annotat
 | `imsg zones` / `read` / `poll` / `attachment` / `photos` | Read Messages in iCloud and iCloud Photos via CloudKit + PCS |
 | `imsg anisette [--v3]` | Print fresh local ClearADI Anisette headers JSON (offline after `provision`) |
 | `imsg icloud <services\|zones\|keychain\|recovery-key\|photos>` | Inspect iCloud dataclasses, arbitrary CloudKit zones, CKKS Keychain/PCS keys, or 28-char Recovery Keys |
-| `imsg kt <inspect\|verify-vrf\|gossip-decode>` | Inspect peer Key Transparency metadata, verify RFC 9381 ECVRF proofs, or decode `KtGossipData` |
+| `imsg kt <inspect\|verify-vrf\|gossip-decode>` | Inspect peer KT metadata (`kt_verified: null`; KT is library-only and not enforced on peer keys), verify RFC 9381 ECVRF proofs, or decode `KtGossipData` |
 | `imsg focus <encode\|decode>` | Seal or decrypt StatusKit Focus availability (`SKStatusPayload`) updates |
 | `clearadi-server <serve\|provision\|headers>` | Standalone Anisette v1/v3 HTTP server and one-shot CLI (`bins/clearadi-server/`) |
 

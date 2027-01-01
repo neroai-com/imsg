@@ -112,10 +112,19 @@ fn try_acquire_conn(counter: &AtomicUsize) -> Option<ActiveConnGuard<'_>> {
 }
 
 fn is_loopback_bind(addr: &str) -> bool {
-    addr.starts_with("127.")
-        || addr.starts_with("[::1]:")
-        || addr.eq_ignore_ascii_case("localhost")
-        || addr.to_ascii_lowercase().starts_with("localhost:")
+    let host = if let Some(rest) = addr.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else if addr.matches(':').count() == 1 {
+        addr.split(':').next().unwrap_or(addr)
+    } else {
+        addr
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
 }
 
 fn default_state_dir() -> PathBuf {
@@ -150,7 +159,11 @@ fn ensure_dir_0700(dir: &Path) -> Result<()> {
 fn write_json_0600(path: &Path, val: &Value) -> Result<()> {
     let mut suffix = [0u8; 6];
     rand::rngs::OsRng.fill_bytes(&mut suffix);
-    let tmp = path.with_extension(format!("tmp-{}-{}", std::process::id(), hex::encode(suffix)));
+    let tmp = path.with_extension(format!(
+        "tmp-{}-{}",
+        std::process::id(),
+        hex::encode(suffix)
+    ));
     let body = serde_json::to_string_pretty(val)
         .map_err(|e| IMessageError::Storage(format!("encode {}: {e}", path.display())))?;
     #[cfg(unix)]
@@ -213,10 +226,16 @@ fn headers_json_v1(provider: &mut DirectAnisette) -> Result<Value> {
     let mut map = serde_json::Map::new();
     map.insert("X-Apple-I-MD".into(), json!(data.one_time_password));
     map.insert("X-Apple-I-MD-M".into(), json!(data.machine_id));
-    map.insert("X-Apple-I-MD-RINFO".into(), json!(data.routing_info_decimal()));
+    map.insert(
+        "X-Apple-I-MD-RINFO".into(),
+        json!(data.routing_info_decimal()),
+    );
     map.insert("X-Apple-I-MD-LU".into(), json!(data.local_user_uuid));
     map.insert("X-Mme-Device-Id".into(), json!(data.device_id));
-    map.insert("X-MMe-Client-Info".into(), json!(data.client_info_or_default()));
+    map.insert(
+        "X-MMe-Client-Info".into(),
+        json!(data.client_info_or_default()),
+    );
     map.insert("X-Apple-I-Client-Time".into(), json!(data.client_time));
     map.insert("X-Apple-I-TimeZone".into(), json!(data.timezone));
     map.insert("X-Apple-Locale".into(), json!(data.locale));
@@ -292,11 +311,7 @@ fn read_http_request(stream: &mut TcpStream) -> std::io::Result<Option<ParsedHtt
     let mut parts = first.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
     let raw_target = parts.next().unwrap_or("/");
-    let path = raw_target
-        .split('?')
-        .next()
-        .unwrap_or("/")
-        .to_string();
+    let path = raw_target.split('?').next().unwrap_or("/").to_string();
 
     let mut headers = Vec::new();
     let mut content_length = 0usize;
@@ -330,7 +345,12 @@ fn read_http_request(stream: &mut TcpStream) -> std::io::Result<Option<ParsedHtt
     }))
 }
 
-fn write_json_response(stream: &mut TcpStream, status: u16, reason: &str, body: &Value) -> std::io::Result<()> {
+fn write_json_response(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    body: &Value,
+) -> std::io::Result<()> {
     let payload = body.to_string();
     let resp = format!(
         "HTTP/1.1 {status} {reason}\r\n\
@@ -541,9 +561,12 @@ USAGE:
 OPTIONS:
   --bind <ADDR>               Listen address (default: 127.0.0.1:6969, env: CLEARADI_BIND)
   --state-dir <DIR>           Persistent 0600 state directory (env: CLEARADI_STATE_DIR)
-  --token <SECRET>            Require Authorization: Bearer <SECRET> (env: CLEARADI_TOKEN)
+  --token-file <PATH>         Read Bearer token from a 0600 file (env: CLEARADI_TOKEN_FILE)
+                              Token may also come from CLEARADI_TOKEN; never pass --token
   --no-auto-provision         Fail on startup if state is missing instead of provisioning
   --allow-remote-provision    Enable POST /v3/provision to rotate device identity
+
+Non-loopback binds require a Bearer token and refuse to start without one.
   -V, --version               Print version and exit
   -h, --help                  Print this help message
 
@@ -558,15 +581,70 @@ ENDPOINTS:
 }
 
 fn flag_val(args: &[String], name: &str) -> Option<String> {
-    args.windows(2)
-        .find(|w| w[0] == name)
-        .map(|w| w[1].clone())
+    args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
+}
+
+fn argv_has_flag(args: &[String], name: &str) -> bool {
+    let eq = format!("{name}=");
+    args.iter().any(|a| a == name || a.starts_with(&eq))
+}
+
+fn reject_token_argv(args: &[String]) -> Result<()> {
+    if argv_has_flag(args, "--token") {
+        return Err(IMessageError::Auth(
+            "--token is rejected because argv is visible in process listings and shell history; \
+             use CLEARADI_TOKEN or --token-file <PATH>"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+fn read_token_file(path: &Path) -> Result<String> {
+    let raw = imsg::store::read_private_nofollow(path)
+        .map_err(|e| IMessageError::Auth(format!("read --token-file {}: {e}", path.display())))?;
+    let raw = String::from_utf8(raw)
+        .map_err(|e| IMessageError::Auth(format!("read --token-file {}: {e}", path.display())))?;
+    Ok(raw.trim_end_matches(['\r', '\n']).to_string())
+}
+
+fn resolve_bearer_token(args: &[String]) -> Result<Option<String>> {
+    reject_token_argv(args)?;
+    if argv_has_flag(args, "--token-file") {
+        let Some(path) = flag_val(args, "--token-file") else {
+            return Err(IMessageError::Auth("usage: --token-file <PATH>".into()));
+        };
+        let token = read_token_file(Path::new(&path))?;
+        if token.trim().is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some(token));
+    }
+    if let Ok(path) = std::env::var("CLEARADI_TOKEN_FILE") {
+        if !path.trim().is_empty() {
+            let token = read_token_file(Path::new(path.trim()))?;
+            if token.trim().is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(token));
+        }
+    }
+    Ok(std::env::var("CLEARADI_TOKEN")
+        .ok()
+        .map(|s| s.trim_end_matches(['\r', '\n']).to_string())
+        .filter(|t| !t.trim().is_empty()))
 }
 
 fn validate_serve_options(opts: &ServerOptions) -> Result<()> {
+    if !is_loopback_bind(&opts.bind) && opts.bearer_token.is_none() {
+        return Err(IMessageError::Auth(format!(
+            "refusing to bind non-loopback address {} without a Bearer token; set CLEARADI_TOKEN or --token-file",
+            opts.bind
+        )));
+    }
     if opts.allow_remote_provision && opts.bearer_token.is_none() {
         return Err(IMessageError::Auth(
-            "--allow-remote-provision requires --token (or CLEARADI_TOKEN) to prevent unauthenticated identity rotation".into(),
+            "--allow-remote-provision requires CLEARADI_TOKEN or --token-file to prevent unauthenticated identity rotation".into(),
         ));
     }
     Ok(())
@@ -596,7 +674,9 @@ fn run() -> Result<i32> {
     let sub = match classify_subcommand(args.get(1).map(String::as_str)) {
         Ok(s) => s,
         Err(unknown) => {
-            eprintln!("error: unknown subcommand '{unknown}' (expected: serve, provision, headers)");
+            eprintln!(
+                "error: unknown subcommand '{unknown}' (expected: serve, provision, headers)"
+            );
             print_usage();
             return Ok(64);
         }
@@ -637,9 +717,7 @@ fn run() -> Result<i32> {
             let bind = flag_val(&args, "--bind")
                 .or_else(|| std::env::var("CLEARADI_BIND").ok())
                 .unwrap_or_else(|| "127.0.0.1:6969".into());
-            let bearer_token = flag_val(&args, "--token")
-                .or_else(|| std::env::var("CLEARADI_TOKEN").ok())
-                .filter(|t| !t.trim().is_empty());
+            let bearer_token = resolve_bearer_token(&args)?;
             let opts = ServerOptions {
                 bind,
                 state_dir,
@@ -648,12 +726,6 @@ fn run() -> Result<i32> {
                 allow_remote_provision: args.iter().any(|a| a == "--allow-remote-provision"),
             };
             validate_serve_options(&opts)?;
-            if !is_loopback_bind(&opts.bind) && opts.bearer_token.is_none() {
-                eprintln!(
-                    "warning: clearadi-server is binding non-loopback address {} without --token / CLEARADI_TOKEN",
-                    opts.bind
-                );
-            }
 
             let provider = match load_provider(&opts.state_dir)? {
                 Some(p) => p,
@@ -672,9 +744,8 @@ fn run() -> Result<i32> {
                 }
             };
 
-            let listener = TcpListener::bind(&opts.bind).map_err(|e| {
-                IMessageError::Network(format!("bind {}: {e}", opts.bind))
-            })?;
+            let listener = TcpListener::bind(&opts.bind)
+                .map_err(|e| IMessageError::Network(format!("bind {}: {e}", opts.bind)))?;
             eprintln!(
                 "clearadi-server {VERSION} listening on http://{} (state: {}, auth: {})",
                 opts.bind,
@@ -788,7 +859,10 @@ mod tests {
         assert!(head_resp.starts_with("HTTP/1.1 200 OK\r\n"));
 
         // 2. /v3/get_headers without token -> 401
-        let (st, _) = http_call(addr, "GET /v3/get_headers HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let (st, _) = http_call(
+            addr,
+            "GET /v3/get_headers HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
         assert_eq!(st, 401);
 
         // 3. GET / with valid token -> v1 flat headers JSON
@@ -843,11 +917,53 @@ mod tests {
         };
         assert!(validate_serve_options(&unsafe_opts).is_err());
 
+        let non_loopback_no_token = ServerOptions {
+            allow_remote_provision: false,
+            ..unsafe_opts.clone()
+        };
+        let err = validate_serve_options(&non_loopback_no_token)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("non-loopback"), "{err}");
+
+        let loopback_ok = ServerOptions {
+            bind: "127.0.0.1:6969".into(),
+            allow_remote_provision: false,
+            bearer_token: None,
+            ..unsafe_opts.clone()
+        };
+        assert!(validate_serve_options(&loopback_ok).is_ok());
+
         let safe_opts = ServerOptions {
             bearer_token: Some("tok".into()),
             ..unsafe_opts
         };
         assert!(validate_serve_options(&safe_opts).is_ok());
+
+        assert!(is_loopback_bind("127.0.0.1:6969"));
+        assert!(is_loopback_bind("127.0.0.2:6969"));
+        assert!(is_loopback_bind("[::1]:6969"));
+        assert!(is_loopback_bind("localhost:6969"));
+        assert!(!is_loopback_bind("0.0.0.0:6969"));
+        assert!(!is_loopback_bind("192.168.1.10:6969"));
+        assert!(!is_loopback_bind("127.example.com:6969"));
+        assert!(!is_loopback_bind("127.0.0.1.example.com:6969"));
+        assert!(!is_loopback_bind("localhost.:6969"));
+
+        let argv_token = vec![
+            "clearadi-server".into(),
+            "serve".into(),
+            "--token".into(),
+            "secret".into(),
+        ];
+        let err = resolve_bearer_token(&argv_token).unwrap_err().to_string();
+        assert!(err.contains("--token"), "{err}");
+        assert!(err.contains("CLEARADI_TOKEN"), "{err}");
+        assert!(err.contains("--token-file"), "{err}");
+
+        assert!(ct_eq_str("Bearer abc", "Bearer abc"));
+        assert!(!ct_eq_str("Bearer abc", "Bearer abd"));
+        assert!(!ct_eq_str("Bearer abc", "Bearer ab"));
 
         // Concurrency counter enforces cap and releases cleanly on drop.
         let ctr = AtomicUsize::new(MAX_CONCURRENT_CONNS);
@@ -858,5 +974,26 @@ mod tests {
             assert!(try_acquire_conn(&ctr).is_none());
         }
         assert_eq!(ctr.load(Ordering::Acquire), MAX_CONCURRENT_CONNS - 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn token_file_reads_0600_and_refuses_0644() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut suffix = [0u8; 6];
+        rand::rngs::OsRng.fill_bytes(&mut suffix);
+        let dir = std::env::temp_dir().join(format!("clearadi-token-{}", hex::encode(suffix)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ok = dir.join("ok");
+        std::fs::write(&ok, b"secret-token\r\n").unwrap();
+        std::fs::set_permissions(&ok, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(read_token_file(&ok).unwrap(), "secret-token");
+
+        let open = dir.join("open");
+        std::fs::write(&open, b"secret-token\n").unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = read_token_file(&open).unwrap_err().to_string();
+        assert!(err.contains("0600") || err.contains("group/other"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

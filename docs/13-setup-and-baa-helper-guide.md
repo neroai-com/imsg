@@ -90,7 +90,7 @@ Run the same binary in server mode on your Mac mini or iOS device (forward via S
 ./identityservicesd serve 8787 "<random-bearer-token>"
 ```
 
-Then pass `--baa-url "http://127.0.0.1:8787" --baa-token "<random-bearer-token>"`.
+Then pass `--baa-url "http://127.0.0.1:8787"` and supply the bearer token via `IMSG_BAA_TOKEN` or `--baa-token-file <PATH>` (`0600`). Do not pass `--baa-token` on the command line.
 
 ### Helper Wire Protocol (`imsg::ids::RemoteBaaSigner`)
 
@@ -147,7 +147,7 @@ imsg send-file friend@example.com ./photo.png --caption "Check this out" --wait 
 imsg listen --download-attachments ./downloads --auto-renew
 ```
 
-`--auto-renew` uses the saved `baa_cmd` or `baa_url` from `config.json` to renew `ids_cert.der` 7 days before expiry or on Apple `c=32`/`66` refresh signals, and runs the same live reachability check after renewal.
+`--auto-renew` uses the saved `baa_cmd` or `baa_url` from `config.json` to renew an existing `ids_cert.der` 7 days before expiry or on Apple `c=32`/`66` refresh signals. Renewal reserves a per-serial ledger slot before the signer runs, stays subject to the cooldown and slot cap, and never takes the `register --force` path. A failed renewal records the attempt, raises a `renewal_due` alert, and stops. `http://` BAA URLs are accepted only for a parsed loopback IP or exact `localhost`. Re-login and `register --force` need a single-use approval from interactive `imsg approve`; `imsgd`, the MCP server, xrust, and SaaS workers must never create those files.
 
 ## Phone Number (`tel:`) Registration and Renewal
 

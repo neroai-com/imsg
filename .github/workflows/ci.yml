@@ -6,6 +6,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -46,4 +49,6 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           node --check worker/src/adi.js
+          node --check worker/src/auth.js
           node --check worker/src/index.js
+          node --test worker/src/auth.test.js

@@ -47,7 +47,8 @@ cargo build --release --locked -p clearadi-server --bin clearadi-server
 # Auto-provision on first startup and listen on 127.0.0.1:6969
 ./target/release/clearadi-server serve
 
-# Require Bearer token authentication on non-loopback interfaces
+# Non-loopback binds refuse to start without a Bearer token
+# Token: CLEARADI_TOKEN or 0600 CLEARADI_TOKEN_FILE / --token-file (never --token)
 CLEARADI_TOKEN="$(openssl rand -hex 24)" \
   ./target/release/clearadi-server serve --bind 0.0.0.0:6969
 ```
@@ -65,8 +66,10 @@ CLEARADI_TOKEN="$(openssl rand -hex 24)" \
 
 ```bash
 docker build -f bins/clearadi-server/Dockerfile -t clearadi-server:latest .
+# Image default bind is 127.0.0.1:6969. Use --network host for host access,
+# or publish a port only with an explicit non-loopback bind plus a token.
 docker run -d --name clearadi-server \
-  -p 127.0.0.1:6969:6969 \
+  --network host \
   -v clearadi-state:/var/lib/clearadi/state \
   clearadi-server:latest
 ```
@@ -80,7 +83,7 @@ rustup target add wasm32-unknown-unknown
 wasm-pack build crates/apple-adi --target web --features wasm --out-dir ../../worker/pkg
 ```
 
-See [`worker/README.md`](../worker/README.md) for Node.js (`NODE_EXTRA_CA_CERTS=src/adi_apple_root.pem`) and Cloudflare Workers TLS notes.
+See [`worker/README.md`](../worker/README.md) for Node.js (`NODE_EXTRA_CA_CERTS=src/adi_apple_root.pem`) and Cloudflare Workers TLS notes. `API_TOKEN` is mandatory. The worker refuses plain-HTTP requests whose host is not loopback; production traffic must be HTTPS (Cloudflare terminates TLS at the edge).
 
 ## 5. Verification Checklist
 

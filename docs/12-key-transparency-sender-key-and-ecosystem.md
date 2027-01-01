@@ -11,6 +11,8 @@
 
 Modern iMessage layers three security and presence subsystems on top of Madrid messaging, backed by an atomic local state store.
 
+**Enforcement status:** Key Transparency in this repository is library-only. `src/kt.rs` implements RFC 9381 ECVRF, RFC 6962 Merkle proofs, sparse-map checks, and gossip decoding, and `imsg kt verify-vrf` can check a caller-supplied proof offline. Peer device keys returned by `id-query` are **not** KT-verified before use. `imsg kt inspect` reports `"kt_verified": null` and must not be read as a verification result.
+
 ## 1. Contact Key Verification / Key Transparency (`src/kt.rs`)
 
 ```mermaid

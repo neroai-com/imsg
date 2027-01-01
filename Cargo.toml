@@ -51,6 +51,7 @@ hex = "0.4"
 
 # HTTP & TLS
 ureq = { version = "2", features = ["json", "tls"], default-features = false, optional = true }
+url = { version = "2", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"], optional = true }
 rustls-pemfile = { version = "2", optional = true }
 webpki-roots = { version = "0.26", optional = true }
@@ -120,6 +121,7 @@ full = [
     "cbc",
     "rand",
     "ureq",
+    "url",
     "rustls",
     "rustls-pemfile",
     "webpki-roots",

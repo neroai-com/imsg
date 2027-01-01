@@ -2,6 +2,19 @@
 
 All notable changes to `imsg` are documented in this file.
 
+## [Unreleased]
+
+### Security
+
+- Gate 2 hardening carried onto the v0.2.0 workspace: loopback-only `http://` BAA signer URLs, BAA tokens kept off argv, `0600` writes for `sync_token` / `push_token.bin`, `open_private_append` refusing group/other-readable files, `StateDirLock`, persisted `attempt_ledger.json` login/register circuit breakers, and `permissions: contents: read` on CI.
+- `clearadi-server` binds `127.0.0.1` by default, including the Docker image (`CLEARADI_BIND=127.0.0.1:6969`). Non-loopback binds refuse to start without a Bearer token from `CLEARADI_TOKEN` or a `0600` token file. `--token` on argv is rejected. Token comparison is constant-time.
+- `imsg icloud keychain --tlk-hex` is rejected; the CKKS TLK is accepted only from `IMSG_CKKS_TLK_HEX` or a `0600` `--tlk-file`.
+- `imsg kt inspect` redacts `push_token_hex` and reports `"kt_verified": null`. Docs and `imsg status` state that Key Transparency is library-only and is not enforced on peer keys.
+- `deploy/com.ehmo.imsg.plist` writes logs to `~/Library/Logs/imsg/` (`0700`) instead of `/tmp`.
+- `worker/` requires `API_TOKEN` (fail closed when unset), compares Bearer tokens in constant time, and leaves only `/healthz` unauthenticated with a body of `{"ok":true}`. Non-loopback plain-HTTP requests are refused; production worker traffic must be HTTPS.
+- BAA signer URLs are parsed once with the WHATWG `url` crate and the same parsed URL is used for the HTTP request. Backslash authorities and non-loopback lookalikes are rejected. Loopback checks use `IpAddr::is_loopback()` or an exact `localhost` match.
+- Login and registration circuit breakers cover `imsg twofa`, fail closed when `attempt_ledger.json` is missing or corrupt after `client.json` or `ids_cert.der` exists, and replace reusable environment overrides with single-use `0600` approval files created by interactive `imsg approve`. Leftover override environment variables are refused. `listen --auto-renew` uses a dedicated non-force renewal path that cannot register a fresh identity. `imsgd`, MCP, xrust, and SaaS workers must never create approval files.
+
 ## [0.2.0] - 2026-12-28
 
 ### Added

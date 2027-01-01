@@ -203,7 +203,10 @@ impl LocalStore {
         }
         let home = std::env::var("HOME")
             .map_err(|_| IMessageError::Storage("HOME unset; set LIVE_STATE_DIR".into()))?;
-        Ok(PathBuf::from(home).join(".local").join("share").join("imsg"))
+        Ok(PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("imsg"))
     }
 
     /// Open (or initialize) a [`LocalStore`] in `dir`. Ensures `dir` exists
@@ -491,7 +494,11 @@ impl LocalStore {
             .values()
             .filter(|m| m.chat_id == chat_id)
             .collect();
-        list.sort_by(|a, b| a.timestamp_ns.cmp(&b.timestamp_ns).then_with(|| a.guid.cmp(&b.guid)));
+        list.sort_by(|a, b| {
+            a.timestamp_ns
+                .cmp(&b.timestamp_ns)
+                .then_with(|| a.guid.cmp(&b.guid))
+        });
         list
     }
 
@@ -634,9 +641,7 @@ impl LocalStore {
     /// Explicitly associate a `group_id` UUID with a participant set.
     pub fn set_group_id(&mut self, participants: &[String], group_id: &str) {
         let key = Self::thread_key(participants);
-        self.data
-            .thread_group_ids
-            .insert(key, group_id.to_string());
+        self.data.thread_group_ids.insert(key, group_id.to_string());
     }
 }
 
@@ -660,6 +665,586 @@ fn ensure_dir_0700(dir: &Path) -> Result<()> {
             .map_err(|e| IMessageError::Storage(format!("create store dir: {e}")))?;
     }
     Ok(())
+}
+
+/// Atomically write `bytes` to `path` with mode `0600` on Unix.
+pub fn save_bytes_0600(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_atomic_0600(path, bytes)
+}
+
+/// `O_NOFOLLOW` for lock, ledger, and approval opens. Numeric so this crate
+/// does not need `libc` or `unsafe`. Returns 0 on platforms without the flag.
+pub fn unix_nofollow_flag() -> i32 {
+    #[cfg(not(unix))]
+    {
+        return 0;
+    }
+    #[cfg(unix)]
+    {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            0x20000
+        }
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        {
+            0x100
+        }
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        )))]
+        {
+            0
+        }
+    }
+}
+
+fn refuse_symlink(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(IMessageError::Storage(format!(
+            "refusing symlink {}",
+            path.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(IMessageError::Storage(format!(
+            "stat {}: {e}",
+            path.display()
+        ))),
+    }
+}
+
+/// Exclusive non-blocking advisory lock on `<state_dir>/.imsg.lock`.
+///
+/// Held for the lifetime of this guard so two concurrent `imsg` processes
+/// cannot mutate PQ3 ratchet or auth state at the same time.
+#[derive(Debug)]
+pub struct StateDirLock {
+    _file: std::fs::File,
+}
+
+impl StateDirLock {
+    /// Acquire an exclusive lock for `dir`. Fails immediately if another
+    /// process already holds the lock.
+    pub fn acquire(dir: impl AsRef<Path>) -> Result<Self> {
+        let dir = dir.as_ref();
+        ensure_dir_0700(dir)?;
+        let path = dir.join(".imsg.lock");
+        refuse_symlink(&path)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+            opts.custom_flags(unix_nofollow_flag());
+        }
+        let file = opts.open(&path).map_err(|e| {
+            IMessageError::Storage(format!("open state lock {}: {e}", path.display()))
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| {
+                    IMessageError::Storage(format!("chmod state lock {}: {e}", path.display()))
+                })?;
+        }
+        match file.try_lock() {
+            Ok(()) => Ok(Self { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) => Err(IMessageError::Storage(format!(
+                "state directory {} is locked by another imsg process",
+                dir.display()
+            ))),
+            Err(std::fs::TryLockError::Error(e)) => Err(IMessageError::Storage(format!(
+                "state directory lock {}: {e}",
+                path.display()
+            ))),
+        }
+    }
+}
+
+/// Login attempt counters persisted in `attempt_ledger.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoginAttemptRecord {
+    /// Unix timestamp of the most recent login attempt.
+    #[serde(default)]
+    pub last_attempt_s: Option<u64>,
+    /// Unix timestamp of the most recent failed login attempt.
+    #[serde(default)]
+    pub last_failure_s: Option<u64>,
+    /// Consecutive failed login attempts since the last success.
+    #[serde(default)]
+    pub consecutive_failures: u32,
+}
+
+/// Registration attempt counters persisted in `attempt_ledger.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterAttemptRecord {
+    /// Attempt timestamps keyed by hardware serial (`"default"` if unknown).
+    #[serde(default)]
+    pub attempts_by_serial: BTreeMap<String, Vec<u64>>,
+    /// Renewal timestamps keyed by hardware serial.
+    #[serde(default)]
+    pub renew_attempts_by_serial: BTreeMap<String, Vec<u64>>,
+    /// Unix timestamp of the most recent failed registration attempt.
+    #[serde(default)]
+    pub last_failure_s: Option<u64>,
+    /// Consecutive failed registration attempts since the last success.
+    #[serde(default)]
+    pub consecutive_failures: u32,
+}
+
+/// Persisted circuit-breaker ledger for login and IDS registration.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttemptLedger {
+    /// Login attempt history.
+    #[serde(default)]
+    pub login: LoginAttemptRecord,
+    /// Registration attempt history.
+    #[serde(default)]
+    pub register: RegisterAttemptRecord,
+}
+
+/// Cooldown after a failed login or registration attempt.
+pub const ATTEMPT_FAILURE_COOLDOWN_SECS: u64 = 60;
+/// Maximum recorded registration attempts per hardware serial before refusing.
+pub const REGISTER_SERIAL_ATTEMPT_CAP: usize = 8;
+
+impl AttemptLedger {
+    const FILENAME: &'static str = "attempt_ledger.json";
+
+    /// Load the ledger from `dir`.
+    ///
+    /// A missing file is treated as an empty ledger only when the state
+    /// directory has never been initialized (`client.json` and `ids_cert.der`
+    /// are both absent). After initialization, a missing or corrupt ledger
+    /// fails closed so deleting the file cannot reset the circuit breakers.
+    pub fn load(dir: impl AsRef<Path>) -> Result<Self> {
+        let dir = dir.as_ref();
+        let path = dir.join(Self::FILENAME);
+        refuse_symlink(&path)?;
+        match read_nofollow(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|e| IMessageError::Storage(format!("attempt ledger decode: {e}"))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if state_dir_initialized(dir) {
+                    Err(IMessageError::Storage(
+                        "attempt ledger missing in an initialized state directory; refusing login/register until an operator re-seeds it"
+                            .into(),
+                    ))
+                } else {
+                    Ok(Self::default())
+                }
+            }
+            Err(e) => Err(IMessageError::Storage(format!("attempt ledger read: {e}"))),
+        }
+    }
+
+    /// Persist the ledger atomically at `0600`.
+    pub fn save(&self, dir: impl AsRef<Path>) -> Result<()> {
+        let dir = dir.as_ref();
+        ensure_dir_0700(dir)?;
+        let bytes = serde_json::to_vec_pretty(self)
+            .map_err(|e| IMessageError::Storage(format!("attempt ledger encode: {e}")))?;
+        save_bytes_0600(&dir.join(Self::FILENAME), &bytes)
+    }
+
+    /// Refuse login while a failure cooldown is active.
+    pub fn check_login_cooldown(&self, now_s: u64) -> Result<()> {
+        if let Some(failed_at) = self.login.last_failure_s {
+            let elapsed = now_s.saturating_sub(failed_at);
+            if elapsed < ATTEMPT_FAILURE_COOLDOWN_SECS {
+                let wait = ATTEMPT_FAILURE_COOLDOWN_SECS - elapsed;
+                return Err(IMessageError::Auth(format!(
+                    "login failed recently; wait {wait}s before retrying to protect Anisette machine IDs"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Record a login attempt timestamp.
+    pub fn record_login_attempt(&mut self, now_s: u64) {
+        self.login.last_attempt_s = Some(now_s);
+    }
+
+    /// Record a failed login and start the cooldown.
+    pub fn record_login_failure(&mut self, now_s: u64) {
+        self.login.last_attempt_s = Some(now_s);
+        self.login.last_failure_s = Some(now_s);
+        self.login.consecutive_failures = self.login.consecutive_failures.saturating_add(1);
+    }
+
+    /// Clear consecutive login failures after a successful login.
+    pub fn record_login_success(&mut self, now_s: u64) {
+        self.login.last_attempt_s = Some(now_s);
+        self.login.consecutive_failures = 0;
+    }
+
+    /// Refuse registration while a failure cooldown is active.
+    pub fn check_register_cooldown(&self, now_s: u64) -> Result<()> {
+        if let Some(failed_at) = self.register.last_failure_s {
+            let elapsed = now_s.saturating_sub(failed_at);
+            if elapsed < ATTEMPT_FAILURE_COOLDOWN_SECS {
+                let wait = ATTEMPT_FAILURE_COOLDOWN_SECS - elapsed;
+                return Err(IMessageError::Ids(format!(
+                    "registration failed recently; wait {wait}s before retrying to protect Apple's per-serial slot limit"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse when this serial already has [`REGISTER_SERIAL_ATTEMPT_CAP`] attempts.
+    pub fn check_register_slot_cap(&self, serial: &str, allow_override: bool) -> Result<()> {
+        let key = if serial.trim().is_empty() {
+            "default"
+        } else {
+            serial.trim()
+        };
+        let count = self
+            .register
+            .attempts_by_serial
+            .get(key)
+            .map(Vec::len)
+            .unwrap_or(0);
+        if count >= REGISTER_SERIAL_ATTEMPT_CAP && !allow_override {
+            return Err(IMessageError::Ids(format!(
+                "registration attempt cap reached for serial {key} ({count} >= {REGISTER_SERIAL_ATTEMPT_CAP}); \
+                 refusing to protect Apple's ~10 registrations per serial \
+                 (write a single-use operator approval file to override)"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Record a renewal attempt. The attempt also occupies a per-serial slot.
+    pub fn record_renew_attempt(&mut self, serial: &str, now_s: u64) {
+        self.record_register_attempt(serial, now_s);
+        self.record_renew_refusal(serial, now_s);
+    }
+
+    /// Record a refused renewal. This is an event only and does not consume a slot.
+    pub fn record_renew_refusal(&mut self, serial: &str, now_s: u64) {
+        let key = if serial.trim().is_empty() {
+            "default".to_string()
+        } else {
+            serial.trim().to_string()
+        };
+        self.register
+            .renew_attempts_by_serial
+            .entry(key)
+            .or_default()
+            .push(now_s);
+    }
+
+    /// Record a registration attempt for `serial`.
+    pub fn record_register_attempt(&mut self, serial: &str, now_s: u64) {
+        let key = if serial.trim().is_empty() {
+            "default".to_string()
+        } else {
+            serial.trim().to_string()
+        };
+        self.register
+            .attempts_by_serial
+            .entry(key)
+            .or_default()
+            .push(now_s);
+    }
+
+    /// Record a failed registration and start the cooldown.
+    pub fn record_register_failure(&mut self, now_s: u64) {
+        self.register.last_failure_s = Some(now_s);
+        self.register.consecutive_failures = self.register.consecutive_failures.saturating_add(1);
+    }
+
+    /// Clear consecutive registration failures after a successful register.
+    pub fn record_register_success(&mut self) {
+        self.register.consecutive_failures = 0;
+    }
+}
+
+/// True when this state directory already holds a login session or IDS cert.
+pub fn state_dir_initialized(dir: &Path) -> bool {
+    dir.join("client.json").exists() || dir.join("ids_cert.der").exists()
+}
+
+/// Single-use operator approval actions for circuit-breaker overrides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApprovalAction {
+    Relogin,
+    RegisterForce,
+    RegisterSlotOverride,
+    ReseedLedger,
+}
+
+impl ApprovalAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Relogin => "relogin",
+            Self::RegisterForce => "register-force",
+            Self::RegisterSlotOverride => "register-slot-override",
+            Self::ReseedLedger => "reseed-ledger",
+        }
+    }
+
+    pub fn parse(name: &str) -> Result<Self> {
+        match name {
+            "relogin" => Ok(Self::Relogin),
+            "register-force" => Ok(Self::RegisterForce),
+            "register-slot-override" => Ok(Self::RegisterSlotOverride),
+            "reseed-ledger" => Ok(Self::ReseedLedger),
+            other => Err(IMessageError::Auth(format!(
+                "unknown approval action {other:?}; expected relogin, register-force, register-slot-override, or reseed-ledger"
+            ))),
+        }
+    }
+
+    fn filename(self) -> String {
+        format!("approval-{}.json", self.as_str())
+    }
+}
+
+/// Approval files expire 10 minutes after they are written.
+pub const APPROVAL_TTL_SECS: u64 = 600;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ApprovalRecord {
+    action: String,
+    serial: String,
+    expires_at_s: u64,
+}
+
+/// Write a `0600` single-use approval file into `dir`.
+///
+/// Refuses unless stdin is a terminal, so piped or scripted input cannot mint
+/// an approval. Operators create approvals with interactive `imsg approve`.
+pub fn write_operator_approval(dir: &Path, action: ApprovalAction, serial: &str) -> Result<()> {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() {
+        return Err(IMessageError::Auth(
+            "approval files require an interactive terminal; piped or scripted input cannot mint them. Run `imsg approve` on a terminal"
+                .into(),
+        ));
+    }
+    write_operator_approval_file(dir, action, serial)
+}
+
+fn write_operator_approval_file(dir: &Path, action: ApprovalAction, serial: &str) -> Result<()> {
+    ensure_dir_0700(dir)?;
+    let now = unix_now_secs();
+    let record = ApprovalRecord {
+        action: action.as_str().to_string(),
+        serial: normalize_serial(serial),
+        expires_at_s: now.saturating_add(APPROVAL_TTL_SECS),
+    };
+    let bytes = serde_json::to_vec_pretty(&record)
+        .map_err(|e| IMessageError::Storage(format!("approval encode: {e}")))?;
+    save_bytes_0600(&dir.join(action.filename()), &bytes)
+}
+
+/// Consume a matching approval file. The file is claimed by atomic rename,
+/// re-validated on the claimed path, then unlinked before the caller proceeds.
+pub fn consume_operator_approval(dir: &Path, action: ApprovalAction, serial: &str) -> Result<()> {
+    let path = dir.join(action.filename());
+    refuse_symlink(&path).map_err(|e| IMessageError::Auth(e.to_string()))?;
+    validate_consumed_approval(&path, action, serial)?;
+    let consumed = dir.join(format!(
+        ".{}.consumed.{}",
+        action.filename(),
+        std::process::id()
+    ));
+    std::fs::rename(&path, &consumed).map_err(|e| {
+        IMessageError::Auth(format!(
+            "missing or unreadable single-use approval file {}: {e}",
+            path.display()
+        ))
+    })?;
+    let claimed = validate_consumed_approval(&consumed, action, serial);
+    std::fs::remove_file(&consumed).map_err(|e| {
+        IMessageError::Storage(format!(
+            "unlink consumed approval {}: {e}",
+            consumed.display()
+        ))
+    })?;
+    claimed
+}
+
+fn validate_consumed_approval(path: &Path, action: ApprovalAction, serial: &str) -> Result<()> {
+    let bytes = read_approval_nofollow(path)?;
+    let record: ApprovalRecord = serde_json::from_slice(&bytes).map_err(|e| {
+        IMessageError::Auth(format!("approval file {} is corrupt: {e}", path.display()))
+    })?;
+    if record.action != action.as_str() {
+        return Err(IMessageError::Auth(format!(
+            "approval file action {:?} does not match {}",
+            record.action,
+            action.as_str()
+        )));
+    }
+    if record.serial != normalize_serial(serial) {
+        return Err(IMessageError::Auth(
+            "approval file serial does not match this device".into(),
+        ));
+    }
+    let now = unix_now_secs();
+    if now > record.expires_at_s {
+        return Err(IMessageError::Auth(
+            "approval file has expired; create a new one with `imsg approve`".into(),
+        ));
+    }
+    if record.expires_at_s > now.saturating_add(APPROVAL_TTL_SECS) {
+        return Err(IMessageError::Auth(
+            "approval file expiry is more than 10 minutes away".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn read_nofollow(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(unix_nofollow_flag());
+    }
+    let mut file = opts.open(path)?;
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut bytes)?;
+    Ok(bytes)
+}
+
+fn normalize_serial(serial: &str) -> String {
+    let trimmed = serial.trim();
+    if trimmed.is_empty() {
+        "default".into()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn read_approval_nofollow(path: &Path) -> Result<Vec<u8>> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(unix_nofollow_flag());
+    }
+    let file = opts.open(path).map_err(|e| {
+        IMessageError::Auth(format!(
+            "missing or unreadable single-use approval file {}: {e}",
+            path.display()
+        ))
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| IMessageError::Storage(format!("stat approval {}: {e}", path.display())))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o777 != 0o600 {
+            return Err(IMessageError::Auth(format!(
+                "approval file {} must be 0600 (got {:o})",
+                path.display(),
+                meta.permissions().mode() & 0o777
+            )));
+        }
+        if !meta.file_type().is_file() {
+            return Err(IMessageError::Auth(format!(
+                "approval file {} must be a regular file",
+                path.display()
+            )));
+        }
+        if meta.uid() != current_uid()? {
+            return Err(IMessageError::Auth(format!(
+                "approval file {} is not owned by the current user",
+                path.display()
+            )));
+        }
+    }
+    let mut bytes = Vec::new();
+    use std::io::Read;
+    (&file)
+        .take(4096)
+        .read_to_end(&mut bytes)
+        .map_err(|e| IMessageError::Storage(format!("read approval {}: {e}", path.display())))?;
+    Ok(bytes)
+}
+
+#[cfg(unix)]
+fn current_uid() -> Result<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let mut suffix = [0u8; 4];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut suffix);
+    let probe = std::env::temp_dir().join(format!(
+        "imsg-uid-{}-{}",
+        std::process::id(),
+        hex::encode(suffix)
+    ));
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        opts.open(&probe)
+            .map_err(|e| IMessageError::Storage(format!("uid probe: {e}")))?;
+    }
+    let uid = std::fs::metadata(&probe)
+        .map_err(|e| IMessageError::Storage(format!("uid probe stat: {e}")))?
+        .uid();
+    let _ = std::fs::remove_file(&probe);
+    Ok(uid)
+}
+
+/// Read a `0600` secret file without following symlinks.
+pub fn read_private_nofollow(path: &Path) -> Result<Vec<u8>> {
+    refuse_symlink(path)?;
+    let bytes = read_nofollow(path)
+        .map_err(|e| IMessageError::Storage(format!("read {}: {e}", path.display())))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = std::fs::symlink_metadata(path)
+            .map_err(|e| IMessageError::Storage(format!("stat {}: {e}", path.display())))?;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(IMessageError::Auth(format!(
+                "refusing to read {}: mode {:04o} is group/other-accessible; chmod 0600",
+                path.display(),
+                meta.permissions().mode() & 0o777
+            )));
+        }
+        if meta.uid() != current_uid()? {
+            return Err(IMessageError::Auth(format!(
+                "refusing to read {}: not owned by the current user",
+                path.display()
+            )));
+        }
+    }
+    Ok(bytes)
 }
 
 fn write_atomic_0600(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -699,7 +1284,9 @@ fn write_atomic_0600(path: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::message_ops::{EditPayload, Reaction, ReactionPayload, RenamePayload, UnsendPayload};
+    use crate::message_ops::{
+        EditPayload, Reaction, ReactionPayload, RenamePayload, UnsendPayload,
+    };
     use crate::messages::{EventMeta, IMMessage};
 
     #[test]
@@ -710,7 +1297,10 @@ mod tests {
 
         let msg = IMMessage::new_text(
             "hello",
-            vec!["mailto:alice@example.com".into(), "mailto:bob@example.com".into()],
+            vec![
+                "mailto:alice@example.com".into(),
+                "mailto:bob@example.com".into(),
+            ],
             "mailto:alice@example.com".into(),
         );
         let ev = ReceivedEvent::Message {
@@ -831,5 +1421,271 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn temp_state_dir(prefix: &str) -> PathBuf {
+        let mut suffix = [0u8; 6];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut suffix);
+        std::env::temp_dir().join(format!("{prefix}-{}", hex::encode(suffix)))
+    }
+
+    #[test]
+    fn state_dir_lock_is_exclusive_and_released_on_drop() {
+        let dir = temp_state_dir("imsg-lock-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = StateDirLock::acquire(&dir).unwrap();
+        let second = StateDirLock::acquire(&dir);
+        assert!(second.is_err(), "second concurrent lock must fail");
+        let msg = second.unwrap_err().to_string();
+        assert!(
+            msg.contains("locked"),
+            "lock error should mention the held lock: {msg}"
+        );
+        drop(first);
+        let third = StateDirLock::acquire(&dir).unwrap();
+        drop(third);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join(".imsg.lock"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attempt_ledger_round_trip_0600_and_circuit_breakers() {
+        let dir = temp_state_dir("imsg-ledger-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut ledger = AttemptLedger::default();
+        ledger.record_login_failure(1_000);
+        ledger.record_register_attempt("default", 1_000);
+        ledger.record_register_failure(1_000);
+        ledger.save(&dir).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join("attempt_ledger.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let loaded = AttemptLedger::load(&dir).unwrap();
+        assert_eq!(loaded.login.consecutive_failures, 1);
+        assert!(loaded.check_login_cooldown(1_030).is_err());
+        assert!(loaded.check_login_cooldown(1_060).is_ok());
+        assert!(loaded.check_register_cooldown(1_030).is_err());
+        assert!(loaded.check_register_cooldown(1_060).is_ok());
+
+        let mut capped = AttemptLedger::default();
+        for i in 0..REGISTER_SERIAL_ATTEMPT_CAP {
+            capped.record_register_attempt("C02TEST", 2_000 + i as u64);
+        }
+        assert!(capped.check_register_slot_cap("C02TEST", false).is_err());
+        assert!(capped.check_register_slot_cap("C02TEST", true).is_ok());
+        assert!(capped.check_register_slot_cap("other", false).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn operator_approval_is_single_use_and_expires() {
+        let dir = temp_state_dir("imsg-approval-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        write_operator_approval_file(&dir, ApprovalAction::Relogin, "default").unwrap();
+        consume_operator_approval(&dir, ApprovalAction::Relogin, "default").unwrap();
+        assert!(consume_operator_approval(&dir, ApprovalAction::Relogin, "default").is_err());
+        assert!(
+            !dir.join("approval-relogin.json").exists(),
+            "consumed approval file must be gone"
+        );
+
+        write_operator_approval_file(&dir, ApprovalAction::RegisterForce, "default").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                dir.join("approval-register-force.json"),
+                std::fs::Permissions::from_mode(0o644),
+            )
+            .unwrap();
+        }
+        assert!(
+            consume_operator_approval(&dir, ApprovalAction::RegisterForce, "default").is_err(),
+            "group/other-readable approval files must be refused"
+        );
+
+        write_operator_approval_file(&dir, ApprovalAction::Relogin, "default").unwrap();
+        let path = dir.join("approval-relogin.json");
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        record["expires_at_s"] = serde_json::json!(1);
+        std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let err = consume_operator_approval(&dir, ApprovalAction::Relogin, "default")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("expired"), "{err}");
+
+        write_operator_approval_file(&dir, ApprovalAction::Relogin, "default").unwrap();
+        let path = dir.join("approval-relogin.json");
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        record["action"] = serde_json::json!("register-force");
+        std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let err = consume_operator_approval(&dir, ApprovalAction::Relogin, "default")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("action"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ledger_save_failure_is_returned() {
+        let dir = temp_state_dir("imsg-ledger-save-fail");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ledger = AttemptLedger::default();
+        ledger.save(&dir).unwrap();
+        let ledger_path = dir.join("attempt_ledger.json");
+        std::fs::remove_file(&ledger_path).unwrap();
+        std::fs::create_dir(&ledger_path).unwrap();
+        let err = ledger.save(&dir).unwrap_err().to_string();
+        assert!(
+            err.contains("store") || err.contains("rename") || err.contains("directory"),
+            "{err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_ledger_is_empty_only_before_state_is_initialized() {
+        let dir = temp_state_dir("imsg-ledger-missing");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let fresh =
+            AttemptLedger::load(&dir).expect("uninitialized dir may start with an empty ledger");
+        assert_eq!(fresh, AttemptLedger::default());
+
+        std::fs::write(dir.join("client.json"), b"{}").unwrap();
+        let err = AttemptLedger::load(&dir).unwrap_err().to_string();
+        assert!(
+            err.contains("missing") || err.contains("ledger"),
+            "initialized state dir must fail closed on a missing ledger: {err}"
+        );
+
+        let _ = std::fs::remove_file(dir.join("client.json"));
+        std::fs::write(dir.join("ids_cert.der"), b"cert").unwrap();
+        let err = AttemptLedger::load(&dir).unwrap_err().to_string();
+        assert!(
+            err.contains("missing") || err.contains("ledger"),
+            "ids_cert.der without a ledger must fail closed: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_ledger_fails_closed() {
+        let dir = temp_state_dir("imsg-ledger-corrupt");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("attempt_ledger.json"), b"{not-json").unwrap();
+        assert!(AttemptLedger::load(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_dir_lock_and_approval_refuse_symlinks() {
+        let dir = temp_state_dir("imsg-nofollow");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("elsewhere");
+        std::fs::write(&target, b"x").unwrap();
+        std::os::unix::fs::symlink(&target, dir.join(".imsg.lock")).unwrap();
+        let err = StateDirLock::acquire(&dir).unwrap_err().to_string();
+        assert!(err.contains("symlink"), "{err}");
+        let _ = std::fs::remove_file(dir.join(".imsg.lock"));
+
+        write_operator_approval_file(&dir, ApprovalAction::Relogin, "OTHER").unwrap();
+        let err = consume_operator_approval(&dir, ApprovalAction::Relogin, "default")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("serial"), "{err}");
+
+        let link = dir.join("approval-relogin.json");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = consume_operator_approval(&dir, ApprovalAction::Relogin, "default")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("symlink"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn renew_attempt_is_recorded_separately() {
+        let mut ledger = AttemptLedger::default();
+        ledger.record_renew_attempt("default", 42);
+        assert_eq!(
+            ledger.register.renew_attempts_by_serial["default"],
+            vec![42]
+        );
+        assert_eq!(ledger.register.attempts_by_serial["default"], vec![42]);
+    }
+
+    #[test]
+    fn approval_write_requires_a_terminal() {
+        use std::io::IsTerminal;
+        let dir = temp_state_dir("imsg-approval-tty");
+        let _ = std::fs::remove_dir_all(&dir);
+        if std::io::stdin().is_terminal() {
+            // This assertion is about non-terminal stdin. A terminal test runner
+            // is outside the piped-input case.
+            return;
+        }
+        let err = write_operator_approval(&dir, ApprovalAction::Relogin, "default")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("imsg approve"), "{err}");
+        assert!(
+            !dir.join("approval-relogin.json").exists(),
+            "non-terminal stdin must not mint an approval file"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn renew_refusal_does_not_consume_a_slot() {
+        let mut ledger = AttemptLedger::default();
+        ledger.record_renew_refusal("default", 7);
+        assert_eq!(ledger.register.renew_attempts_by_serial["default"], vec![7]);
+        assert!(ledger
+            .register
+            .attempts_by_serial
+            .get("default")
+            .map(Vec::is_empty)
+            .unwrap_or(true));
     }
 }
