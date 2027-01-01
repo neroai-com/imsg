@@ -2,12 +2,19 @@
 //!
 //! The CLI approval writer stays public for `imsg approve` and only checks
 //! `stdin().is_terminal()`. A daemon launched from an interactive shell
-//! would pass that check unless fd 0 is no longer a TTY.
+//! would pass that check unless the process leaves the terminal session
+//! and fd 0 is no longer a TTY.
 
 use std::io::IsTerminal;
 
-/// Point fd 0 at `/dev/null` so `stdin().is_terminal()` is false.
+/// Start a new session and point fd 0 at `/dev/null`.
+///
+/// `setsid()` fails with `EPERM` when this process is already a process-group
+/// leader, which is common for a foreground shell job. In that case the
+/// process joins the parent group and retries `setsid()`. Stdin is always
+/// redirected to `/dev/null` afterwards so `stdin().is_terminal()` is false.
 pub fn detach_stdin_from_terminal() -> std::io::Result<()> {
+    start_new_session();
     let null = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -19,6 +26,16 @@ pub fn detach_stdin_from_terminal() -> std::io::Result<()> {
         ));
     }
     Ok(())
+}
+
+fn start_new_session() {
+    if rustix::process::setsid().is_ok() {
+        return;
+    }
+    if let Some(parent) = rustix::process::getppid() {
+        let _ = rustix::process::setpgid(None, Some(parent));
+    }
+    let _ = rustix::process::setsid();
 }
 
 /// True when this process stdin is a terminal.

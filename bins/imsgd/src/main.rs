@@ -9,9 +9,10 @@ fn main() -> ExitCode {
     let mut args: Vec<String> = env::args().skip(1).collect();
     let grant_send = args.first().map(String::as_str) == Some("grant-send");
     let help = args.iter().any(|a| a == "--help" || a == "-h");
-    // Daemon mode detaches before any other work so a TTY launch cannot
-    // make stdin().is_terminal() true. `grant-send` stays on the operator
-    // terminal; that helper is not the long-lived daemon.
+    // Daemon mode detaches before any other work: setsid plus /dev/null on
+    // fd 0 so a TTY launch cannot make stdin().is_terminal() true.
+    // `grant-send` stays on the operator terminal; that helper is not the
+    // long-lived daemon.
     if !grant_send && !help {
         if let Err(e) = imsgd::tty::detach_stdin_from_terminal() {
             eprintln!("imsgd: cannot detach stdin from the terminal: {e}");

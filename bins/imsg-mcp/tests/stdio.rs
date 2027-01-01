@@ -240,14 +240,31 @@ fn open_pty_pair() -> (std::fs::File, std::fs::File) {
     (master.into(), slave.into())
 }
 
+fn list_state_files(state: &std::path::Path) -> Vec<String> {
+    let mut names = Vec::new();
+    let Ok(entries) = std::fs::read_dir(state) else {
+        return names;
+    };
+    for entry in entries.flatten() {
+        names.push(entry.file_name().to_string_lossy().into_owned());
+    }
+    names.sort();
+    names
+}
+
 #[test]
 fn mcp_refuses_to_start_when_stdin_is_a_pty() {
     use std::io::IsTerminal;
     use std::process::{Command, Stdio};
 
+    let state = temp_state();
+    let runtime = state.join("run");
+    let before = list_state_files(&state);
     let (master, slave) = open_pty_pair();
     assert!(slave.is_terminal());
     let output = Command::new(env!("CARGO_BIN_EXE_imsg-mcp"))
+        .env("IMSG_STATE_DIR", &state)
+        .env("IMSG_RUNTIME_DIR", &runtime)
         .stdin(slave)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -259,7 +276,18 @@ fn mcp_refuses_to_start_when_stdin_is_a_pty() {
         "imsg-mcp must refuse a TTY stdin: {output:?}"
     );
     let err = String::from_utf8_lossy(&output.stderr);
-    assert!(err.contains("terminal"), "{err}");
+    assert!(
+        err.contains("stdin is a terminal") && err.contains("refuse to start"),
+        "{err}"
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "refused MCP must write nothing to stdout: {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(list_state_files(&state), before);
+    assert!(circuit_breaker_approval_files(&state).is_empty());
+    assert!(!runtime.exists(), "refused MCP must not create a runtime dir");
 }
 
 #[test]

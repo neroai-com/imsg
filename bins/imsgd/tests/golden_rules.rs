@@ -533,6 +533,16 @@ fn daemon_under_pty_detaches_stdin_and_cannot_write_approvals() {
     assert_eq!(hello["stdin_is_terminal"], false);
     assert_no_circuit_breaker_approvals(&state);
 
+    for method in ["operator.login", "operator.register", "operator.renew"] {
+        let _ = rpc_call(&sock, method, json!({}));
+    }
+    let _ = rpc_call(
+        &sock,
+        "prepare_send",
+        json!({"to": ["alice@example.com"], "text": "pty"}),
+    );
+    assert_no_circuit_breaker_approvals(&state);
+
     let _ = child.kill();
     let _ = child.wait();
     assert_no_circuit_breaker_approvals(&state);

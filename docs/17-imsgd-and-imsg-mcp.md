@@ -13,8 +13,8 @@ This software is licensed under **MITNC-1.0**. Section 2 excludes Anthropic, PBC
 - Login and `register --force` stay on the interactive CLI. MCP operator tools are not listed and are refused with a pointer to `imsg`.
 - `imsgd` and `imsg-mcp` hold no force-register method. The daemon registrar trait exposes `renew` only. Forced registration exists only on interactive `imsg register --force` after a terminal check and a single-use approval file.
 - Sends require a draft from `imsg_prepare_send` and a single-use approval bound to that draft hash. The agent cannot grant the approval.
-- On daemon start, `imsgd` points stdin at `/dev/null` so `stdin().is_terminal()` is false even when launched from a shell. `imsgd grant-send` stays on the operator terminal.
-- `imsg-mcp` needs stdin for JSON-RPC, so it refuses to start when stdin is a terminal. MCP hosts must connect a pipe.
+- On daemon start, `imsgd` calls `setsid()` and points stdin at `/dev/null` so `stdin().is_terminal()` is false even when launched from a shell. `imsgd grant-send` stays on the operator terminal.
+- `imsg-mcp` needs stdin for JSON-RPC, so it refuses to start when stdin is a terminal. MCP hosts must connect a pipe. A PTY launch exits non-zero and writes nothing.
 
 ## Build
 
