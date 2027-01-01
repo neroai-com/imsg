@@ -84,7 +84,7 @@ Read-only tools (`imsg_doctor`, `imsg_status`, `imsg_handles`, `imsg_query_peer`
 imsgd grant-send <draft_id>
 ```
 
-`grant-send` refuses unless stdin is a terminal. It writes a single-use `0600` grant file bound to the draft action, hardware serial, and draft hash. The daemon checks those fields before consuming the file. That file is not an `imsg approve` circuit-breaker approval.
+`grant-send` refuses unless stdin is a terminal. It prints the recipient, body, and attachment names and sizes, then asks for `y/N` confirmation. Only a yes writes a single-use `0600` grant file bound to the draft action, hardware serial, and draft hash. The grant directory must be `0700`, owned by the daemon user, and not under `/tmp`. The daemon checks those fields before consuming the file. That file is not an `imsg approve` circuit-breaker approval.
 
 Mutation tools with no courier backend (`react`, `edit_message`, `unsend_message`, group changes, receipts, and typing) return `IMSG_COURIER_OFFLINE` and do not consume the approval.
 4. The agent calls `imsg_request_approval` again and receives `approval_id`.

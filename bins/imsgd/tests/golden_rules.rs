@@ -8,12 +8,21 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+fn test_state_root() -> PathBuf {
+    let root = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".into()))
+        .join(".cache")
+        .join("imsgd-tests");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    root
+}
+
 fn temp_state() -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("imsgd-test-{nanos}-{}", std::process::id()));
+    let dir = test_state_root().join(format!("imsgd-test-{nanos}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     dir
@@ -675,23 +684,29 @@ fn grant_send_refuses_non_tty_stdin_and_succeeds_on_a_pty() {
     assert!(err.contains("terminal"), "{err}");
     assert!(!state.join("imsgd-send-grant.json").exists());
 
-    let (master, slave) = open_pty_pair();
+    let (mut master, slave) = open_pty_pair();
     assert!(slave.is_terminal());
-    let granted = Command::new(env!("CARGO_BIN_EXE_imsgd"))
+    let child = Command::new(env!("CARGO_BIN_EXE_imsgd"))
         .args(["grant-send", &draft_id])
         .env("IMSG_STATE_DIR", &state)
         .stdin(slave)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
+        .spawn()
         .expect("grant-send under pty");
-    let _master = master;
+    use std::io::Write;
+    master.write_all(b"y\n").expect("confirm grant on pty");
+    let granted = child.wait_with_output().expect("grant-send pty output");
+    let stderr = String::from_utf8_lossy(&granted.stderr);
     assert!(
         granted.status.success(),
-        "grant-send must succeed on a pty: stdout={} stderr={}",
+        "grant-send must succeed on a pty: stdout={} stderr={stderr}",
         String::from_utf8_lossy(&granted.stdout),
-        String::from_utf8_lossy(&granted.stderr)
     );
+    assert!(stderr.contains("recipient"), "{stderr}");
+    assert!(stderr.contains("grant"), "{stderr}");
+    assert!(stderr.contains("[y/N]"), "{stderr}");
+    assert!(!stderr.to_ascii_lowercase().contains("password"), "{stderr}");
     let out = String::from_utf8_lossy(&granted.stdout);
     assert!(out.contains("approval_id"), "{out}");
 }

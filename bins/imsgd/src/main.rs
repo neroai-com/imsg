@@ -5,6 +5,33 @@ use imsgd::paths::{resolve_runtime_dir, resolve_state_dir, socket_path};
 use std::env;
 use std::process::ExitCode;
 
+fn print_grant_preview(draft: &serde_json::Value) {
+    let preview = draft.get("preview").cloned().unwrap_or(serde_json::Value::Null);
+    let recipients = preview
+        .get("recipients")
+        .cloned()
+        .unwrap_or(serde_json::json!([]));
+    let body = preview.get("body").cloned().unwrap_or(serde_json::Value::Null);
+    eprintln!("Send draft preview (no secrets):");
+    eprintln!("  recipient: {recipients}");
+    eprintln!("  body: {body}");
+    if let Some(attachments) = preview.get("attachments").and_then(|v| v.as_array()) {
+        if attachments.is_empty() {
+            eprintln!("  attachments: none");
+        } else {
+            for att in attachments {
+                let name = att.get("name").and_then(|v| v.as_str()).unwrap_or("attachment");
+                let size = att
+                    .get("size")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "unknown".into());
+                eprintln!("  attachment: {name} ({size} bytes)");
+            }
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let mut args: Vec<String> = env::args().skip(1).collect();
     let grant_send = args.first().map(String::as_str) == Some("grant-send");
@@ -62,6 +89,7 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
         };
+        print_grant_preview(&draft);
         let action = draft.get("action").and_then(|v| v.as_str()).unwrap_or("");
         let draft_hash = draft
             .get("draft_hash")

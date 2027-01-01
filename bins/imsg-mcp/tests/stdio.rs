@@ -13,7 +13,12 @@ fn temp_state() -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("imsg-mcp-test-{nanos}-{}", std::process::id()));
+    let root = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".into()))
+        .join(".cache")
+        .join("imsgd-tests");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let dir = root.join(format!("imsg-mcp-test-{nanos}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     let ledger = dir.join("attempt_ledger.json");

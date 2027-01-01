@@ -90,6 +90,54 @@ fn refuse_unsafe_runtime_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Grant files live in the state directory. Refuse a grant directory that is
+/// not `0700`, not owned by this process, or sits under `/tmp`.
+pub fn refuse_grant_dir(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let canon = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    if path_is_under_tmp(&canon) || path_is_under_tmp(dir) {
+        return Err(DaemonError::new(
+            "IMSG_INVALID_ARGUMENT",
+            "grant directory must not be under /tmp",
+            false,
+        ));
+    }
+    let meta = std::fs::symlink_metadata(dir).map_err(|e| {
+        DaemonError::new(
+            "IMSG_INVALID_ARGUMENT",
+            format!("stat grant directory {}: {e}", dir.display()),
+            false,
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(DaemonError::new(
+            "IMSG_INVALID_ARGUMENT",
+            "grant directory must be a real directory",
+            false,
+        ));
+    }
+    if meta.permissions().mode() & 0o777 != 0o700 {
+        return Err(DaemonError::new(
+            "IMSG_INVALID_ARGUMENT",
+            format!(
+                "grant directory {} must be 0700 (got {:o})",
+                dir.display(),
+                meta.permissions().mode() & 0o777
+            ),
+            false,
+        ));
+    }
+    let euid = rustix::process::geteuid().as_raw();
+    if meta.uid() != euid {
+        return Err(DaemonError::new(
+            "IMSG_INVALID_ARGUMENT",
+            "grant directory is not owned by the daemon user",
+            false,
+        ));
+    }
+    Ok(())
+}
+
 fn path_is_under_tmp(path: &Path) -> bool {
     path == Path::new("/tmp")
         || path.starts_with("/tmp/")

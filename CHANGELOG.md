@@ -22,6 +22,7 @@ All notable changes to `imsg` are documented in this file.
 - `imsgd` and `imsg-mcp` never call, wrap, or re-export `imsg` approval-writing functions and never create `imsg approve` files. A golden-rule source scan fails if either crate's `src/` or `build.rs` mentions the CLI approval writers or force-register entry points. Send-grant files are consumed with the same nofollow, mode, owner, expiry-cap, and rename-then-unlink checks as operator approvals.
 - Daemon start calls `setsid()` and redirects stdin to `/dev/null` so `is_terminal()` is false. `imsg-mcp` refuses to start when stdin is a terminal, because stdio MCP must keep the JSON-RPC pipe.
 - Send-grant files are bound to action, serial, and draft hash. Unimplemented mutation tools return `IMSG_COURIER_OFFLINE` before consuming an approval. `Daemon::call` is crate-private so a linking crate cannot set the operator channel.
+- `imsgd grant-send` shows a secret-free draft preview and requires TTY confirmation. Grant directories must be `0700`, owned by the daemon user, and outside `/tmp`. Daemon start purges expired grants and leftover consumed grant files.
 
 ## [0.2.0] - 2026-12-28
 

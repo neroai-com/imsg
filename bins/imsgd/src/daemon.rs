@@ -10,7 +10,8 @@ use crate::eventlog::EventLog;
 use crate::handles::normalize_handle;
 use crate::paths::{
     confine_to_dir, ensure_dir_0700, inbox_dir, outbox_dir, refuse_git_work_tree,
-    resolve_runtime_dir, resolve_state_dir, sanitize_filename, socket_path, unix_now_secs,
+    refuse_grant_dir, resolve_runtime_dir, resolve_state_dir, sanitize_filename, socket_path,
+    unix_now_secs,
     validate_baa_url_if_configured, verify_secret_modes,
 };
 use crate::peercred::authorize_peer;
@@ -71,7 +72,12 @@ impl Daemon {
     /// Bind the daemon. Fails if another owner holds [`StateDirLock`].
     pub fn start(config: DaemonConfig) -> Result<Self> {
         refuse_git_work_tree(&config.state_dir)?;
+        if config.state_dir.exists() {
+            refuse_grant_dir(&config.state_dir)?;
+        }
         ensure_dir_0700(&config.state_dir)?;
+        refuse_grant_dir(&config.state_dir)?;
+        purge_stale_grant_files(&config.state_dir)?;
         let lock = StateDirLock::acquire(&config.state_dir)
             .map_err(|e| DaemonError::new("IMSG_STATE_LOCKED", e.to_string(), false))?;
         verify_secret_modes(&config.state_dir)?;
@@ -327,7 +333,7 @@ fn dispatch(
         "guard_status" => guard_status(state_dir),
         "events.since" | "imsg_events_since" => events_since(inner, &params),
         "prepare_send" => prepare_send(inner, state_dir, &params),
-        "get_draft" => get_draft(inner, &params),
+        "get_draft" => get_draft(inner, state_dir, &params),
         "request_approval" => request_approval(inner, &params),
         "operator.grant_send" => grant_send(inner, state_dir, &params, operator_channel),
         "send_message" => send_message(inner, state_dir, &params),
@@ -678,7 +684,7 @@ fn prepare_send(inner: &mut Inner, state_dir: &Path, params: &Value) -> Result<V
     }))
 }
 
-fn get_draft(inner: &Inner, params: &Value) -> Result<Value> {
+fn get_draft(inner: &Inner, state_dir: &Path, params: &Value) -> Result<Value> {
     let draft_id = required_str(params, "draft_id")?;
     let draft = inner.approvals.get_draft(draft_id)?;
     Ok(json!({
@@ -686,6 +692,38 @@ fn get_draft(inner: &Inner, params: &Value) -> Result<Value> {
         "action": draft.action,
         "draft_hash": draft.draft_hash,
         "expires_at": draft.expires_at,
+        "preview": draft_preview(state_dir, draft),
+    }))
+}
+
+fn draft_preview(state_dir: &Path, draft: &crate::approvals::Draft) -> Value {
+    let recipients = draft
+        .payload
+        .get("to")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    let body = draft
+        .payload
+        .get("text")
+        .or_else(|| draft.payload.get("caption"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let mut attachments = Vec::new();
+    if let Some(file_ref) = draft.payload.get("file_ref").and_then(|v| v.as_str()) {
+        let name = Path::new(file_ref)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(file_ref);
+        let size = confine_to_dir(&crate::paths::outbox_dir(state_dir), file_ref)
+            .ok()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len());
+        attachments.push(json!({"name": name, "size": size}));
+    }
+    crate::redact::scrub(json!({
+        "recipients": recipients,
+        "body": body,
+        "attachments": attachments,
     }))
 }
 
@@ -748,7 +786,28 @@ pub fn write_send_grant_file(
             false,
         ));
     }
+    confirm_grant_on_tty()?;
+    refuse_grant_dir(state_dir)?;
     write_send_grant_file_unchecked(state_dir, draft_id, action, serial, draft_hash)
+}
+
+fn confirm_grant_on_tty() -> Result<()> {
+    use std::io::{BufRead, Write};
+    eprint!("Grant this send? [y/N] ");
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line).map_err(|e| {
+        DaemonError::new("IMSG_APPROVAL_REQUIRED", format!("read confirmation: {e}"), false)
+    })?;
+    let answer = line.trim();
+    if answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes") {
+        return Ok(());
+    }
+    Err(DaemonError::new(
+        "IMSG_APPROVAL_REQUIRED",
+        "send grant was not confirmed",
+        false,
+    ))
 }
 
 fn write_send_grant_file_unchecked(
@@ -777,10 +836,11 @@ fn consume_send_grant_file(
     serial: &str,
     draft_hash: &str,
 ) -> Result<()> {
+    refuse_grant_dir(state_dir)?;
     let path = state_dir.join("imsgd-send-grant.json");
     refuse_grant_symlink(&path)?;
     validate_send_grant_file(&path, draft_id, action, serial, draft_hash)?;
-    let consumed = state_dir.join(format!(".imsgd-send-grant.consumed.{}", std::process::id()));
+    let consumed = state_dir.join(consumed_grant_name()?);
     std::fs::rename(&path, &consumed).map_err(|e| {
         DaemonError::new(
             "IMSG_APPROVAL_REQUIRED",
@@ -800,6 +860,74 @@ fn consume_send_grant_file(
         )
     })?;
     claimed
+}
+
+fn consumed_grant_name() -> Result<String> {
+    use std::io::Read;
+    let mut rnd = [0u8; 8];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut rnd))
+        .map_err(|e| {
+            DaemonError::new(
+                "IMSG_APPROVAL_INVALID",
+                format!("OS randomness unavailable: {e}"),
+                false,
+            )
+        })?;
+    Ok(format!(
+        ".imsgd-send-grant.consumed.{}.{}",
+        std::process::id(),
+        hex::encode(rnd)
+    ))
+}
+
+fn purge_stale_grant_files(state_dir: &Path) -> Result<()> {
+    let entries = std::fs::read_dir(state_dir).map_err(|e| {
+        DaemonError::new(
+            "IMSG_INVALID_ARGUMENT",
+            format!("read grant directory {}: {e}", state_dir.display()),
+            false,
+        )
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|e| {
+            DaemonError::new("IMSG_INVALID_ARGUMENT", format!("read grant directory: {e}"), false)
+        })?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(".imsgd-send-grant.consumed.") {
+            std::fs::remove_file(entry.path()).map_err(|e| {
+                DaemonError::new(
+                    "IMSG_INVALID_ARGUMENT",
+                    format!("purge {}: {e}", entry.path().display()),
+                    false,
+                )
+            })?;
+            continue;
+        }
+        if name == "imsgd-send-grant.json" && grant_file_expired(&entry.path())? {
+            std::fs::remove_file(entry.path()).map_err(|e| {
+                DaemonError::new(
+                    "IMSG_INVALID_ARGUMENT",
+                    format!("purge expired grant {}: {e}", entry.path().display()),
+                    false,
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn grant_file_expired(path: &Path) -> Result<bool> {
+    let bytes = read_grant_nofollow(path)?;
+    let value: Value = serde_json::from_slice(&bytes).map_err(|_| {
+        DaemonError::new("IMSG_APPROVAL_INVALID", "send-grant file is corrupt", false)
+    })?;
+    let expires = value
+        .get("expires_at")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    Ok(unix_now_secs() > expires)
 }
 
 fn refuse_grant_symlink(path: &Path) -> Result<()> {
@@ -1347,8 +1475,12 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("imsgd-grant-{}-{}", std::process::id(), nanos));
+        let root = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".into()))
+            .join(".cache")
+            .join("imsgd-tests");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let dir = root.join(format!("imsgd-grant-{}-{}", std::process::id(), nanos));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         dir
@@ -1510,5 +1642,77 @@ mod tests {
             .call("operator.register", json!({"force": true}))
             .unwrap_err();
         assert_eq!(err.body.code, "IMSG_REGISTER_APPROVAL_REQUIRED");
+    }
+
+    #[test]
+    fn send_grant_expired_is_refused() {
+        let state = temp_state();
+        write_grant(&state, "draft-1", unix_now_secs().saturating_sub(5), 0o600);
+        let err = consume_ok(&state).unwrap_err();
+        assert_eq!(err.body.code, "IMSG_APPROVAL_INVALID");
+        assert!(err.body.message.contains("expired"));
+        assert!(state.join("imsgd-send-grant.json").exists());
+    }
+
+    #[test]
+    fn send_grant_wrong_owner_is_refused() {
+        let state = temp_state();
+        write_grant(&state, "draft-1", unix_now_secs().saturating_add(60), 0o600);
+        let path = state.join("imsgd-send-grant.json");
+        let status = std::process::Command::new("sudo")
+            .args(["-n", "chown", "root:root"])
+            .arg(&path)
+            .status()
+            .expect("sudo chown");
+        assert!(status.success(), "sudo chown root failed");
+        assert!(path.ends_with("imsgd-send-grant.json"));
+        let err = consume_ok(&state).unwrap_err();
+        let _ = std::process::Command::new("sudo")
+            .args(["-n", "chown", "ubuntu:ubuntu"])
+            .arg(&path)
+            .status();
+        assert!(
+            err.body.code == "IMSG_APPROVAL_INVALID" || err.body.code == "IMSG_APPROVAL_REQUIRED",
+            "{}",
+            err.body.message
+        );
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn grant_dir_under_tmp_is_refused() {
+        let dir = std::env::temp_dir().join(format!("imsgd-tmp-grant-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let err = refuse_grant_dir(&dir).unwrap_err();
+        assert!(err.body.message.contains("/tmp"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grant_dir_wrong_mode_is_refused() {
+        let state = temp_state();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = refuse_grant_dir(&state).unwrap_err();
+        assert!(err.body.message.contains("0700"));
+    }
+
+    #[test]
+    fn daemon_start_purges_expired_and_consumed_grants() {
+        let state = temp_state();
+        seed_ledger(&state);
+        write_grant(&state, "draft-1", unix_now_secs().saturating_sub(5), 0o600);
+        let leftover = state.join(".imsgd-send-grant.consumed.1.deadbeef");
+        std::fs::write(&leftover, b"{}").unwrap();
+        std::fs::set_permissions(&leftover, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let daemon = Daemon::start(DaemonConfig {
+            state_dir: state.clone(),
+            runtime_dir: state.join("run"),
+            mock: true,
+        })
+        .expect("start");
+        assert!(!state.join("imsgd-send-grant.json").exists());
+        assert!(!leftover.exists());
+        drop(daemon);
     }
 }
