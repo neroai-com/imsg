@@ -236,6 +236,7 @@ fn daemon_cannot_create_approval_files() {
 
 const FORBIDDEN_SOURCE_IDS: &[&str] = &[
     "write_operator_approval",
+    "write_operator_approval_with_terminal",
     "cmd_approve",
     "mint_setup_relogin_approval",
     "register_force",
