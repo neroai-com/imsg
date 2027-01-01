@@ -573,6 +573,9 @@ mod tests {
             .unwrap()
             .as_nanos();
         for root in ["/var/tmp", "/dev/shm"] {
+            if !Path::new(root).is_dir() {
+                continue;
+            }
             let dir = PathBuf::from(format!(
                 "{root}/imsgd-tmp-detect-{nanos}-{}",
                 std::process::id()
