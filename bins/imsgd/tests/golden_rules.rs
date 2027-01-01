@@ -28,8 +28,53 @@ fn temp_state() -> PathBuf {
     dir
 }
 
-fn start_mock(state: &Path) -> Daemon {
+fn runtime_dir(state: &Path) -> PathBuf {
     let runtime = state.join("run");
+    std::fs::create_dir_all(&runtime).unwrap();
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+    runtime
+}
+
+/// Kills and waits for a spawned child if the test panics or returns early.
+struct ChildGuard(Option<std::process::Child>);
+
+impl ChildGuard {
+    fn new(child: std::process::Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn wait_with_output(mut self) -> std::io::Result<std::process::Output> {
+        let child = self.0.take().expect("child");
+        child.wait_with_output()
+    }
+
+    fn kill_and_wait(&mut self) {
+        if let Some(child) = self.0.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.0 = None;
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn spawn_output(cmd: &mut std::process::Command) -> std::process::Output {
+    let child = cmd.spawn().expect("spawn child");
+    ChildGuard::new(child)
+        .wait_with_output()
+        .expect("wait for child")
+}
+
+fn start_mock(state: &Path) -> Daemon {
+    let runtime = runtime_dir(state);
     let daemon = Daemon::start(DaemonConfig {
         state_dir: state.to_path_buf(),
         runtime_dir: runtime,
@@ -575,7 +620,7 @@ fn open_pty_pair() -> (std::fs::File, std::fs::File) {
 #[test]
 fn daemon_under_pty_detaches_stdin_and_cannot_write_approvals() {
     use std::io::IsTerminal;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     let state = temp_state();
     seed_ledger(&state);
@@ -586,14 +631,18 @@ fn daemon_under_pty_detaches_stdin_and_cannot_write_approvals() {
         "pty slave must be a terminal before the daemon detaches"
     );
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_imsgd"))
+    let _ = runtime_dir(&state);
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_imsgd"))
         .arg("--mock")
+        .env_remove("XDG_RUNTIME_DIR")
         .env("IMSG_STATE_DIR", &state)
+        .env("IMSG_RUNTIME_DIR", state.join("run"))
         .stdin(slave)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn imsgd under pty");
+    let mut child = ChildGuard::new(child);
     let _master = master;
 
     let sock = runtime.join("imsgd.sock");
@@ -621,8 +670,7 @@ fn daemon_under_pty_detaches_stdin_and_cannot_write_approvals() {
     );
     assert_no_circuit_breaker_approvals(&state);
 
-    let _ = child.kill();
-    let _ = child.wait();
+    child.kill_and_wait();
     assert_no_circuit_breaker_approvals(&state);
 }
 
@@ -649,15 +697,20 @@ fn permissive_secret_file_fails_start() {
 #[test]
 fn grant_send_refuses_non_tty_stdin_and_succeeds_on_a_pty() {
     use std::io::IsTerminal;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     let state = temp_state();
     seed_registered(&state);
     let daemon = start_mock(&state);
+    let full_body = "grant-body-line-one\ngrant-body-line-two";
     let draft = rpc_call(
         &daemon.socket_path,
         "prepare_send",
-        json!({"to": ["tel:+15550100"], "text": "grant"}),
+        json!({
+            "to": ["tel:+15550100", "alice@example.com"],
+            "text": full_body,
+            "subject": "grant-subject-line"
+        }),
     )
     .unwrap();
     let draft_id = draft["draft_id"].as_str().unwrap().to_string();
@@ -668,14 +721,37 @@ fn grant_send_refuses_non_tty_stdin_and_succeeds_on_a_pty() {
     )
     .unwrap();
 
-    let refused = Command::new(env!("CARGO_BIN_EXE_imsgd"))
-        .args(["grant-send", &draft_id])
-        .env("IMSG_STATE_DIR", &state)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .expect("grant-send without a terminal");
+    let refused_first = spawn_output(
+        std::process::Command::new(env!("CARGO_BIN_EXE_imsgd"))
+            .args(["grant-send", "draft-does-not-exist"])
+            .env_remove("XDG_RUNTIME_DIR")
+            .env("IMSG_STATE_DIR", &state)
+            .env("IMSG_RUNTIME_DIR", state.join("missing-run"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    );
+    assert!(
+        !refused_first.status.success(),
+        "grant-send must refuse non-TTY stdin before get_draft: {refused_first:?}"
+    );
+    let first_err = String::from_utf8_lossy(&refused_first.stderr);
+    assert!(first_err.contains("terminal"), "{first_err}");
+    assert!(
+        !first_err.contains("draft-does-not-exist") && !first_err.contains("connect"),
+        "is_terminal must run before get_draft: {first_err}"
+    );
+
+    let refused = spawn_output(
+        std::process::Command::new(env!("CARGO_BIN_EXE_imsgd"))
+            .args(["grant-send", &draft_id])
+            .env_remove("XDG_RUNTIME_DIR")
+            .env("IMSG_STATE_DIR", &state)
+            .env("IMSG_RUNTIME_DIR", state.join("run"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    );
     assert!(
         !refused.status.success(),
         "grant-send must refuse non-TTY stdin: {refused:?}"
@@ -683,18 +759,119 @@ fn grant_send_refuses_non_tty_stdin_and_succeeds_on_a_pty() {
     let err = String::from_utf8_lossy(&refused.stderr);
     assert!(err.contains("terminal"), "{err}");
     assert!(!state.join("imsgd-send-grant.json").exists());
+    assert!(daemon.mock_sends().is_empty());
 
     let (mut master, slave) = open_pty_pair();
     assert!(slave.is_terminal());
-    let child = Command::new(env!("CARGO_BIN_EXE_imsgd"))
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_imsgd"))
         .args(["grant-send", &draft_id])
+        .env_remove("XDG_RUNTIME_DIR")
         .env("IMSG_STATE_DIR", &state)
+        .env("IMSG_RUNTIME_DIR", state.join("run"))
         .stdin(slave)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("grant-send under pty");
+    let child = ChildGuard::new(child);
     use std::io::Write;
+    master.write_all(b"n\n").expect("decline grant on pty");
+    let declined = child.wait_with_output().expect("grant-send decline output");
+    assert!(
+        !declined.status.success(),
+        "grant-send must not mint without y: {declined:?}"
+    );
+    assert!(!state.join("imsgd-send-grant.json").exists());
+    assert!(daemon.mock_sends().is_empty());
+
+    let outbox = state.join("outbox");
+    std::fs::create_dir_all(&outbox).unwrap();
+    std::fs::set_permissions(&outbox, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let attach = outbox.join("preview.bin");
+    std::fs::write(&attach, b"abcdef").unwrap();
+    let attach_draft = rpc_call(
+        &daemon.socket_path,
+        "prepare_send",
+        json!({
+            "action": "send_attachment",
+            "to": ["bob@example.com", "tel:+15550199"],
+            "file_ref": "preview.bin",
+            "caption": "full-attachment-caption"
+        }),
+    )
+    .unwrap();
+    let attach_id = attach_draft["draft_id"].as_str().unwrap().to_string();
+    rpc_call(
+        &daemon.socket_path,
+        "request_approval",
+        json!({"draft_id": attach_id}),
+    )
+    .unwrap();
+    let (mut master, slave) = open_pty_pair();
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_imsgd"))
+        .args(["grant-send", &attach_id])
+        .env_remove("XDG_RUNTIME_DIR")
+        .env("IMSG_STATE_DIR", &state)
+        .env("IMSG_RUNTIME_DIR", state.join("run"))
+        .stdin(slave)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("attachment grant-send under pty");
+    let child = ChildGuard::new(child);
+    master
+        .write_all(b"n\n")
+        .expect("decline attachment grant on pty");
+    let attach_declined = child
+        .wait_with_output()
+        .expect("attachment grant-send decline output");
+    let attach_stderr = String::from_utf8_lossy(&attach_declined.stderr);
+    assert!(!attach_declined.status.success(), "{attach_declined:?}");
+    assert!(
+        attach_stderr.contains("bob@example.com")
+            || attach_stderr.contains("mailto:bob@example.com"),
+        "{attach_stderr}"
+    );
+    assert!(attach_stderr.contains("tel:+15550199"), "{attach_stderr}");
+    assert!(
+        attach_stderr.contains("full-attachment-caption"),
+        "{attach_stderr}"
+    );
+    assert!(attach_stderr.contains("preview.bin"), "{attach_stderr}");
+    assert!(attach_stderr.contains("6 bytes"), "{attach_stderr}");
+    assert!(
+        attach_stderr.contains("file_sha256") || attach_stderr.contains("payload"),
+        "{attach_stderr}"
+    );
+    let attach_hash = attach_draft["draft_hash"].as_str().unwrap_or("");
+    let _ = attach_hash;
+    if let Some(sha) = attach_draft
+        .pointer("/preview/payload/file_sha256")
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            attach_draft
+                .pointer("/preview/file_sha256")
+                .and_then(|v| v.as_str())
+        })
+    {
+        assert!(attach_stderr.contains(sha), "{attach_stderr}");
+    }
+    assert!(!state.join("imsgd-send-grant.json").exists());
+    assert!(daemon.mock_sends().is_empty());
+
+    let (mut master, slave) = open_pty_pair();
+    assert!(slave.is_terminal());
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_imsgd"))
+        .args(["grant-send", &draft_id])
+        .env_remove("XDG_RUNTIME_DIR")
+        .env("IMSG_STATE_DIR", &state)
+        .env("IMSG_RUNTIME_DIR", state.join("run"))
+        .stdin(slave)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("grant-send under pty");
+    let child = ChildGuard::new(child);
     master.write_all(b"y\n").expect("confirm grant on pty");
     let granted = child.wait_with_output().expect("grant-send pty output");
     let stderr = String::from_utf8_lossy(&granted.stderr);
@@ -703,12 +880,27 @@ fn grant_send_refuses_non_tty_stdin_and_succeeds_on_a_pty() {
         "grant-send must succeed on a pty: stdout={} stderr={stderr}",
         String::from_utf8_lossy(&granted.stdout),
     );
-    assert!(stderr.contains("recipient"), "{stderr}");
-    assert!(stderr.contains("grant"), "{stderr}");
+    assert!(
+        stderr.contains("tel:+15550100")
+            || stderr.contains("mailto:")
+            || stderr.contains("+15550100"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("alice@example.com") || stderr.contains("mailto:alice@example.com"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("grant-body-line-one"), "{stderr}");
+    assert!(stderr.contains("grant-body-line-two"), "{stderr}");
+    assert!(stderr.contains("grant-subject-line"), "{stderr}");
     assert!(stderr.contains("[y/N]"), "{stderr}");
-    assert!(!stderr.to_ascii_lowercase().contains("password"), "{stderr}");
+    assert!(
+        !stderr.to_ascii_lowercase().contains("password"),
+        "{stderr}"
+    );
     let out = String::from_utf8_lossy(&granted.stdout);
     assert!(out.contains("approval_id"), "{out}");
+    assert!(daemon.mock_sends().is_empty());
 }
 
 #[test]
@@ -840,4 +1032,80 @@ fn unimplemented_mutations_return_offline_without_consuming_approval() {
     )
     .unwrap_err();
     assert_eq!(typing.body.code, "IMSG_COURIER_OFFLINE");
+}
+
+fn grant_for(daemon: &Daemon, state: &Path, prepare: Value) -> (String, Value) {
+    let draft = call(daemon, "prepare_send", prepare).unwrap();
+    let draft_id = draft["draft_id"].as_str().unwrap().to_string();
+    call(daemon, "request_approval", json!({"draft_id": draft_id})).unwrap();
+    write_send_grant_fixture(state, &draft);
+    let granted = call(daemon, "operator.grant_send", json!({"draft_id": draft_id})).unwrap();
+    (granted["approval_id"].as_str().unwrap().to_string(), draft)
+}
+
+#[test]
+fn send_paths_check_courier_before_consuming_approval() {
+    let state = temp_state();
+    seed_registered(&state);
+    let outbox = state.join("outbox");
+    std::fs::create_dir_all(&outbox).unwrap();
+    std::fs::set_permissions(&outbox, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(outbox.join("note.txt"), b"courier-bytes").unwrap();
+    let daemon = start_mock(&state);
+
+    let (send_approval, _) = grant_for(
+        &daemon,
+        &state,
+        json!({"to": ["alice@example.com"], "text": "offline-send"}),
+    );
+    daemon.set_courier_available(false);
+    let send_params = json!({
+        "to": ["alice@example.com"],
+        "text": "offline-send",
+        "approval_id": send_approval
+    });
+    let err = call(&daemon, "send_message", send_params.clone()).unwrap_err();
+    assert_eq!(err.body.code, "IMSG_COURIER_OFFLINE");
+    let again = call(&daemon, "send_message", send_params.clone()).unwrap_err();
+    assert_eq!(again.body.code, "IMSG_COURIER_OFFLINE");
+    assert!(daemon.mock_sends().is_empty());
+    daemon.set_courier_available(true);
+    let sent = call(&daemon, "send_message", send_params).unwrap();
+    assert_eq!(sent["submitted"], true);
+
+    let (attach_approval, _) = grant_for(
+        &daemon,
+        &state,
+        json!({
+            "action": "send_attachment",
+            "to": ["alice@example.com"],
+            "file_ref": "note.txt",
+            "caption": "offline-attach"
+        }),
+    );
+    daemon.set_courier_available(false);
+    let attach_params = json!({
+        "to": ["alice@example.com"],
+        "file_ref": "note.txt",
+        "caption": "offline-attach",
+        "approval_id": attach_approval
+    });
+    let err = call(&daemon, "send_attachment", attach_params.clone()).unwrap_err();
+    assert_eq!(err.body.code, "IMSG_COURIER_OFFLINE");
+    let again = call(&daemon, "send_attachment", attach_params.clone()).unwrap_err();
+    assert_eq!(again.body.code, "IMSG_COURIER_OFFLINE");
+    daemon.set_courier_available(true);
+    let attached = call(&daemon, "send_attachment", attach_params).unwrap();
+    assert_eq!(attached["file_name"], "note.txt");
+
+    let (loop_approval, _) = grant_for(&daemon, &state, json!({"action": "loopback"}));
+    daemon.set_courier_available(false);
+    let loop_params = json!({"mode": "loopback", "approval_id": loop_approval});
+    let err = call(&daemon, "verify", loop_params.clone()).unwrap_err();
+    assert_eq!(err.body.code, "IMSG_COURIER_OFFLINE");
+    let again = call(&daemon, "verify", loop_params.clone()).unwrap_err();
+    assert_eq!(again.body.code, "IMSG_COURIER_OFFLINE");
+    daemon.set_courier_available(true);
+    let looped = call(&daemon, "verify", loop_params).unwrap();
+    assert_eq!(looped["ok"], true);
 }

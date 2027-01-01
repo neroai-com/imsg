@@ -14,7 +14,9 @@ This software is licensed under **MITNC-1.0**. Section 2 excludes Anthropic, PBC
 - `imsgd` and `imsg-mcp` hold no force-register method. The daemon registrar trait exposes `renew` only. Forced registration exists only on interactive `imsg register --force` after a terminal check and a single-use approval file.
 - Sends require a draft from `imsg_prepare_send` and a single-use approval bound to that draft hash. The agent cannot grant the approval.
 - On daemon start, `imsgd` calls `setsid()` and points stdin at `/dev/null` so `stdin().is_terminal()` is false even when launched from a shell. `EPERM` from `setsid` means the process is already a session leader and is treated as success. `imsgd grant-send` stays on the operator terminal.
-- `IMSG_RUNTIME_DIR` is refused when it is world-writable or under `/tmp`.
+- `IMSG_RUNTIME_DIR` is refused when it is world-writable or under `/tmp`, `/var/tmp`, or `/dev/shm` after canonicalization. If `XDG_RUNTIME_DIR` or `$XDG_RUNTIME_DIR/imsg` is under those roots or world-writable, the daemon falls back to `<state_dir>/run`. That fallback is refused when the state directory is not owned by the daemon user, sits under those roots, or has a world-writable parent.
+- `imsgd grant-send` checks for an interactive terminal before it fetches the draft. It then prints every field that feeds the draft hash, including recipients, the full body, `subject`, and each attachment name, size, and SHA-256, then mints only after an explicit `y`.
+- Daemon start takes `StateDirLock` before purging grants. Unexpired grants survive restart. A corrupt grant is renamed aside and does not block startup. Purge logs only a count.
 - `imsg-mcp` needs stdin for JSON-RPC, so it refuses to start when stdin is a terminal. MCP hosts must connect a pipe. A PTY launch exits non-zero and writes nothing.
 
 ## Build
@@ -43,7 +45,7 @@ On start the daemon:
 2. Takes `StateDirLock`.
 3. Refuses group/other-readable secret files.
 4. Rejects a configured BAA signer URL that uses `http://` to a non-loopback host (`IMSG_BAA_SIGNER_INSECURE_URL`). Loopback checks parse the URL and compare `IpAddr::is_loopback()` or the exact host `localhost`.
-5. Binds a Unix domain socket at `$IMSG_RUNTIME_DIR/imsgd.sock`, else `$XDG_RUNTIME_DIR/imsg/imsgd.sock`, else `<state_dir>/run/imsgd.sock`. The runtime directory is `0700` and the socket is `0600`. There is no localhost TCP or HTTP listener.
+5. Binds a Unix domain socket at `$IMSG_RUNTIME_DIR/imsgd.sock`, else `$XDG_RUNTIME_DIR/imsg/imsgd.sock` when that path is safe, else `<state_dir>/run/imsgd.sock`. An `XDG_RUNTIME_DIR` under `/tmp` or world-writable falls back to `<state_dir>/run`. The runtime directory is `0700` and the socket is `0600`. There is no localhost TCP or HTTP listener.
 
 IPC is newline-delimited JSON-RPC 2.0. On accept, the daemon reads peer credentials (`SO_PEERCRED` on Linux via `rustix`, `getpeereid` on macOS) and requires the peer uid to equal the daemon uid.
 

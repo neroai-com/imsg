@@ -23,6 +23,9 @@ All notable changes to `imsg` are documented in this file.
 - Daemon start calls `setsid()` and redirects stdin to `/dev/null` so `is_terminal()` is false. `imsg-mcp` refuses to start when stdin is a terminal, because stdio MCP must keep the JSON-RPC pipe.
 - Send-grant files are bound to action, serial, and draft hash. Unimplemented mutation tools return `IMSG_COURIER_OFFLINE` before consuming an approval. `Daemon::call` is crate-private so a linking crate cannot set the operator channel.
 - `imsgd grant-send` shows a secret-free draft preview and requires TTY confirmation. Grant directories must be `0700`, owned by the daemon user, and outside `/tmp`. Daemon start purges expired grants and leftover consumed grant files.
+- An unsafe `XDG_RUNTIME_DIR` (under `/tmp` or world-writable) falls back to `<state_dir>/run` rather than placing the socket there. The fallback is refused when the state directory is unowned, under `/tmp`, or under a world-writable parent.
+- `imsgd grant-send` prints every recipient, the full body, `subject`, and each attachment name and size, and mints only after `y`. Stale-grant purge runs after the state lock, keeps unexpired grants, renames a corrupt grant aside, and logs only a count.
+- `send_message`, `send_attachment`, and loopback verify return `IMSG_COURIER_OFFLINE` before consuming an approval when the courier is unavailable. Grant field checks use constant-time comparison. Runtime and grant directories under `/var/tmp` or `/dev/shm` are refused.
 
 ## [0.2.0] - 2026-12-28
 

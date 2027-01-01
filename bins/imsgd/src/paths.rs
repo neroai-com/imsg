@@ -51,10 +51,76 @@ pub fn resolve_runtime_dir(state_dir: &Path) -> Result<PathBuf> {
     }
     if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
         if !xdg.trim().is_empty() {
-            return Ok(PathBuf::from(xdg).join("imsg"));
+            return runtime_dir_from_xdg(state_dir, Path::new(&xdg));
         }
     }
+    refuse_state_dir_for_runtime(state_dir)?;
     Ok(state_dir.join("run"))
+}
+
+/// Use `$XDG_RUNTIME_DIR/imsg` only when that directory is safe.
+/// If `XDG_RUNTIME_DIR` itself, or the `imsg` child, is under `/tmp` or
+/// world-writable, fall back to `state_dir/run`. The fallback is refused
+/// when the state directory is unowned, under `/tmp`, or has a
+/// world-writable parent.
+fn runtime_dir_from_xdg(state_dir: &Path, xdg: &Path) -> Result<PathBuf> {
+    let candidate = xdg.join("imsg");
+    if refuse_unsafe_runtime_dir(xdg).is_err() || refuse_unsafe_runtime_dir(&candidate).is_err() {
+        refuse_state_dir_for_runtime(state_dir)?;
+        let fallback = state_dir.join("run");
+        refuse_unsafe_runtime_dir(&fallback)?;
+        return Ok(fallback);
+    }
+    Ok(candidate)
+}
+
+/// State directory used for the socket fallback must be owned by the
+/// daemon user, outside `/tmp`, and not sit under a world-writable parent.
+pub fn refuse_state_dir_for_runtime(state_dir: &Path) -> Result<()> {
+    if path_is_under_tmp(state_dir)
+        || state_dir
+            .canonicalize()
+            .ok()
+            .is_some_and(|p| path_is_under_tmp(&p))
+    {
+        return Err(DaemonError::new(
+            "IMSG_INVALID_ARGUMENT",
+            "state directory must not be under /tmp",
+            false,
+        ));
+    }
+    if state_dir.exists() {
+        refuse_grant_dir(state_dir)?;
+    }
+    refuse_world_writable_parent(state_dir)
+}
+
+fn refuse_world_writable_parent(dir: &Path) -> Result<()> {
+    let Some(parent) = dir.parent() else {
+        return Ok(());
+    };
+    if !parent.exists() {
+        return Ok(());
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(parent)
+        .map_err(|e| {
+            DaemonError::new(
+                "IMSG_INVALID_ARGUMENT",
+                format!("stat state directory parent: {e}"),
+                false,
+            )
+        })?
+        .permissions()
+        .mode();
+    if mode & 0o002 != 0 {
+        return Err(DaemonError::new(
+            "IMSG_INVALID_ARGUMENT",
+            "state directory parent is world-writable",
+            false,
+        ));
+    }
+    Ok(())
 }
 
 fn refuse_unsafe_runtime_dir(dir: &Path) -> Result<()> {
@@ -63,7 +129,7 @@ fn refuse_unsafe_runtime_dir(dir: &Path) -> Result<()> {
     if path_is_under_tmp(&canon) || path_is_under_tmp(dir) {
         return Err(DaemonError::new(
             "IMSG_INVALID_ARGUMENT",
-            "IMSG_RUNTIME_DIR must not be under /tmp",
+            "runtime directory must not be under /tmp",
             false,
         ));
     }
@@ -82,7 +148,7 @@ fn refuse_unsafe_runtime_dir(dir: &Path) -> Result<()> {
         if mode & 0o002 != 0 {
             return Err(DaemonError::new(
                 "IMSG_INVALID_ARGUMENT",
-                "IMSG_RUNTIME_DIR is world-writable",
+                "runtime directory is world-writable",
                 false,
             ));
         }
@@ -131,18 +197,30 @@ pub fn refuse_grant_dir(dir: &Path) -> Result<()> {
     if meta.uid() != euid {
         return Err(DaemonError::new(
             "IMSG_INVALID_ARGUMENT",
-            "grant directory is not owned by the daemon user",
+            "state directory is not owned by the daemon user",
             false,
         ));
     }
+    refuse_world_writable_parent(dir)?;
     Ok(())
 }
 
 fn path_is_under_tmp(path: &Path) -> bool {
-    path == Path::new("/tmp")
-        || path.starts_with("/tmp/")
-        || path == Path::new("/private/tmp")
-        || path.starts_with("/private/tmp/")
+    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    path_is_under_tmp_root(path) || path_is_under_tmp_root(&canon)
+}
+
+fn path_is_under_tmp_root(path: &Path) -> bool {
+    const ROOTS: &[&str] = &[
+        "/tmp",
+        "/private/tmp",
+        "/var/tmp",
+        "/private/var/tmp",
+        "/dev/shm",
+    ];
+    ROOTS
+        .iter()
+        .any(|root| path == Path::new(root) || path.starts_with(format!("{root}/")))
 }
 
 pub fn socket_path(runtime_dir: &Path) -> PathBuf {
@@ -398,4 +476,138 @@ pub fn unix_now_ns() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn unsafe_xdg_runtime_dir_falls_back_to_state_run() {
+        let root = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".into()))
+            .join(".cache")
+            .join("imsgd-tests");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let state = root.join(format!("xdg-fallback-state-{nanos}-{}", std::process::id()));
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let tmp_xdg = PathBuf::from(format!(
+            "/tmp/xdg-test-imsg-fallback-{nanos}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp_xdg).unwrap();
+        std::fs::set_permissions(&tmp_xdg, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let chosen = runtime_dir_from_xdg(&state, &tmp_xdg).unwrap();
+        assert_eq!(chosen, state.join("run"));
+        let _ = std::fs::remove_dir_all(&tmp_xdg);
+
+        let writable = root.join(format!("xdg-world-writable-{nanos}-{}", std::process::id()));
+        std::fs::create_dir_all(&writable).unwrap();
+        std::fs::set_permissions(&writable, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let chosen = runtime_dir_from_xdg(&state, &writable).unwrap();
+        assert_eq!(chosen, state.join("run"));
+
+        let safe = root.join(format!("xdg-safe-{nanos}-{}", std::process::id()));
+        std::fs::create_dir_all(&safe).unwrap();
+        std::fs::set_permissions(&safe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let chosen = runtime_dir_from_xdg(&state, &safe).unwrap();
+        assert_eq!(chosen, safe.join("imsg"));
+
+        let tmp_xdg_again = PathBuf::from(format!(
+            "/tmp/xdg-test-imsg-fallback-again-{nanos}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp_xdg_again).unwrap();
+        std::fs::set_permissions(&tmp_xdg_again, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let tmp_state = PathBuf::from(format!(
+            "/tmp/imsgd-xdg-fallback-state-{nanos}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp_state).unwrap();
+        std::fs::set_permissions(&tmp_state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let err = runtime_dir_from_xdg(&tmp_state, &tmp_xdg_again).unwrap_err();
+        assert!(err.body.message.contains("/tmp"));
+        let _ = std::fs::remove_dir_all(&tmp_state);
+        let _ = std::fs::remove_dir_all(&tmp_xdg_again);
+
+        let ww_parent = root.join(format!("xdg-ww-parent-{nanos}-{}", std::process::id()));
+        std::fs::create_dir_all(&ww_parent).unwrap();
+        std::fs::set_permissions(&ww_parent, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let ww_state = ww_parent.join("state");
+        std::fs::create_dir_all(&ww_state).unwrap();
+        std::fs::set_permissions(&ww_state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let tmp_xdg_ww = PathBuf::from(format!(
+            "/tmp/xdg-test-imsg-ww-{nanos}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp_xdg_ww).unwrap();
+        std::fs::set_permissions(&tmp_xdg_ww, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let err = runtime_dir_from_xdg(&ww_state, &tmp_xdg_ww).unwrap_err();
+        assert!(err.body.message.contains("world-writable"));
+        let _ = std::fs::set_permissions(&ww_parent, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::remove_dir_all(&ww_parent);
+        let _ = std::fs::remove_dir_all(&tmp_xdg_ww);
+    }
+
+    #[test]
+    fn tmp_detection_covers_var_tmp_and_dev_shm() {
+        assert!(path_is_under_tmp(Path::new("/tmp")));
+        assert!(path_is_under_tmp(Path::new("/tmp/imsg-runtime")));
+        assert!(path_is_under_tmp(Path::new("/var/tmp")));
+        assert!(path_is_under_tmp(Path::new("/var/tmp/imsg-runtime")));
+        assert!(path_is_under_tmp(Path::new("/dev/shm")));
+        assert!(path_is_under_tmp(Path::new("/dev/shm/imsg-runtime")));
+        assert!(!path_is_under_tmp(Path::new(
+            "/home/ubuntu/.cache/imsgd-tests"
+        )));
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        for root in ["/var/tmp", "/dev/shm"] {
+            let dir = PathBuf::from(format!(
+                "{root}/imsgd-tmp-detect-{nanos}-{}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let err = refuse_grant_dir(&dir).unwrap_err();
+            assert_eq!(err.body.code, "IMSG_INVALID_ARGUMENT");
+            assert!(
+                err.body.message.contains("/tmp"),
+                "{}: {}",
+                dir.display(),
+                err.body.message
+            );
+            let canon = dir.canonicalize().unwrap();
+            assert!(path_is_under_tmp(&canon), "{}", canon.display());
+
+            let link_root =
+                PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".into()))
+                    .join(".cache")
+                    .join("imsgd-tests");
+            std::fs::create_dir_all(&link_root).unwrap();
+            std::fs::set_permissions(&link_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let link = link_root.join(format!("tmp-link-{nanos}-{}", std::process::id()));
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(&dir, &link).unwrap();
+            assert!(
+                path_is_under_tmp(&link),
+                "canonicalized symlink {} must count as under {root}",
+                link.display()
+            );
+            let err = refuse_grant_dir(&link).unwrap_err();
+            assert_eq!(err.body.code, "IMSG_INVALID_ARGUMENT");
+            let _ = std::fs::remove_file(&link);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }

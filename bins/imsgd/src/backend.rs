@@ -6,7 +6,7 @@ use crate::handles::normalize_handle;
 use imsg::store::save_bytes_0600;
 use serde_json::{json, Value};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 /// Outbound send recorded by a backend.
@@ -32,6 +32,8 @@ pub trait RenewalRegistrar: Send {
 /// This trait has no force-register method (Addendum B.7).
 pub trait AccountBackend: Send {
     fn courier_state(&self) -> &'static str;
+    fn courier_available(&self) -> bool;
+    fn set_courier_available(&self, _available: bool) {}
     fn login_calls(&self) -> usize;
     fn register_calls(&self) -> usize;
     fn send_records(&self) -> Vec<SendRecord>;
@@ -59,6 +61,7 @@ pub struct MockBackend {
     register_calls: AtomicUsize,
     sends: Mutex<Vec<SendRecord>>,
     courier: &'static str,
+    available: AtomicBool,
 }
 
 impl Default for MockBackend {
@@ -68,6 +71,7 @@ impl Default for MockBackend {
             register_calls: AtomicUsize::new(0),
             sends: Mutex::new(Vec::new()),
             courier: "offline",
+            available: AtomicBool::new(true),
         }
     }
 }
@@ -81,6 +85,12 @@ impl MockBackend {
 impl AccountBackend for MockBackend {
     fn courier_state(&self) -> &'static str {
         self.courier
+    }
+    fn courier_available(&self) -> bool {
+        self.available.load(Ordering::SeqCst)
+    }
+    fn set_courier_available(&self, available: bool) {
+        self.available.store(available, Ordering::SeqCst);
     }
     fn login_calls(&self) -> usize {
         self.login_calls.load(Ordering::SeqCst)
@@ -149,7 +159,10 @@ impl AccountBackend for MockBackend {
         _text: &str,
     ) -> Result<SendRecord> {
         let rec = SendRecord {
-            guid: format!("MOCK-GUID-{}", self.sends.lock().map(|g| g.len()).unwrap_or(0) + 1),
+            guid: format!(
+                "MOCK-GUID-{}",
+                self.sends.lock().map(|g| g.len()).unwrap_or(0) + 1
+            ),
             group_id: "MOCK-GROUP".into(),
             recipients: recipients.iter().map(|h| normalize_handle(h)).collect(),
             used_5032_retry: true,
@@ -161,7 +174,9 @@ impl AccountBackend for MockBackend {
     }
 
     fn verify_baa_only(&mut self, _dir: &Path) -> Result<Value> {
-        Ok(json!({"ok": true, "checks": [{"name": "baa_only", "status": "ok", "detail": "mock signer"}]}))
+        Ok(
+            json!({"ok": true, "checks": [{"name": "baa_only", "status": "ok", "detail": "mock signer"}]}),
+        )
     }
 
     fn verify_reachability(&mut self, dir: &Path) -> Result<Value> {
@@ -181,7 +196,9 @@ impl AccountBackend for MockBackend {
 impl RenewalRegistrar for MockBackend {
     fn renew(&mut self, dir: &Path) -> Result<Value> {
         if !ids_cert_present(dir) {
-            return Err(not_configured("ids_cert.der missing; mock renew cannot register a fresh identity"));
+            return Err(not_configured(
+                "ids_cert.der missing; mock renew cannot register a fresh identity",
+            ));
         }
         Ok(json!({"renewed": true, "force": false}))
     }
@@ -208,6 +225,9 @@ impl ProductionBackend {
 impl AccountBackend for ProductionBackend {
     fn courier_state(&self) -> &'static str {
         self.courier
+    }
+    fn courier_available(&self) -> bool {
+        false
     }
     fn login_calls(&self) -> usize {
         0
@@ -343,7 +363,10 @@ pub fn client_has_valid_session(dir: &Path) -> bool {
     let Some(login) = v.get("login") else {
         return false;
     };
-    let needs_2fa = login.get("needs_2fa").and_then(|b| b.as_bool()).unwrap_or(true);
+    let needs_2fa = login
+        .get("needs_2fa")
+        .and_then(|b| b.as_bool())
+        .unwrap_or(true);
     let dsid = login.get("dsid").and_then(|s| s.as_str()).unwrap_or("");
     !needs_2fa && !dsid.is_empty()
 }

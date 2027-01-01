@@ -28,9 +28,12 @@ fn temp_state() -> PathBuf {
 }
 
 fn start_mock(state: &std::path::Path) -> Daemon {
+    let runtime = state.join("run");
+    std::fs::create_dir_all(&runtime).unwrap();
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
     let daemon = Daemon::start(DaemonConfig {
         state_dir: state.to_path_buf(),
-        runtime_dir: state.join("run"),
+        runtime_dir: runtime,
         mock: true,
     })
     .unwrap();
@@ -82,7 +85,9 @@ fn initialize_and_tools_list_hide_operator_tools() {
     assert!(names.contains(&"imsg_doctor".into()));
     assert!(names.contains(&"imsg_prepare_send".into()));
     assert!(!names.iter().any(|n| n.contains("operator")));
-    assert!(!names.iter().any(|n| n.contains("force") || n.contains("register")));
+    assert!(!names
+        .iter()
+        .any(|n| n.contains("force") || n.contains("register")));
 }
 
 #[test]
@@ -96,7 +101,9 @@ fn mcp_cannot_reach_a_force_register_path() {
         .iter()
         .map(|t| t["name"].as_str().unwrap().to_string())
         .collect();
-    assert!(!names.iter().any(|n| n.contains("force") || n.contains("register")));
+    assert!(!names
+        .iter()
+        .any(|n| n.contains("force") || n.contains("register")));
 
     for name in [
         "imsg_operator_register",
@@ -117,7 +124,9 @@ fn mcp_cannot_reach_a_force_register_path() {
             .or_else(|| resp["result"]["content"][0]["text"].as_str())
             .unwrap_or("");
         assert!(
-            msg.contains("interactive") || msg.contains("unknown tool") || msg.contains("operator-only"),
+            msg.contains("interactive")
+                || msg.contains("unknown tool")
+                || msg.contains("operator-only"),
             "{name}: {msg}"
         );
     }
@@ -210,7 +219,10 @@ fn doctor_and_query_peer_scan_clean() {
         "tools/call",
         json!({"name": "imsg_query_peer", "arguments": {"handle": "bob@example.com"}}),
     );
-    assert_eq!(peer["result"]["structuredContent"]["kt_verified"], Value::Null);
+    assert_eq!(
+        peer["result"]["structuredContent"]["kt_verified"],
+        Value::Null
+    );
     assert_eq!(
         peer["result"]["structuredContent"]["handle"],
         "mailto:bob@example.com"
@@ -245,6 +257,25 @@ fn open_pty_pair() -> (std::fs::File, std::fs::File) {
     (master.into(), slave.into())
 }
 
+/// Kills and waits for a spawned child if the test panics or returns early.
+struct ChildGuard(Option<std::process::Child>);
+
+impl ChildGuard {
+    fn wait_with_output(mut self) -> std::io::Result<std::process::Output> {
+        let child = self.0.take().expect("child");
+        child.wait_with_output()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 fn list_state_files(state: &std::path::Path) -> Vec<String> {
     let mut names = Vec::new();
     let Ok(entries) = std::fs::read_dir(state) else {
@@ -267,14 +298,18 @@ fn mcp_refuses_to_start_when_stdin_is_a_pty() {
     let before = list_state_files(&state);
     let (master, slave) = open_pty_pair();
     assert!(slave.is_terminal());
-    let output = Command::new(env!("CARGO_BIN_EXE_imsg-mcp"))
+    let child = Command::new(env!("CARGO_BIN_EXE_imsg-mcp"))
+        .env_remove("XDG_RUNTIME_DIR")
         .env("IMSG_STATE_DIR", &state)
         .env("IMSG_RUNTIME_DIR", &runtime)
         .stdin(slave)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
+        .spawn()
         .expect("spawn imsg-mcp under pty");
+    let output = ChildGuard(Some(child))
+        .wait_with_output()
+        .expect("wait for imsg-mcp under pty");
     let _master = master;
     assert!(
         !output.status.success(),
@@ -292,7 +327,10 @@ fn mcp_refuses_to_start_when_stdin_is_a_pty() {
     );
     assert_eq!(list_state_files(&state), before);
     assert!(circuit_breaker_approval_files(&state).is_empty());
-    assert!(!runtime.exists(), "refused MCP must not create a runtime dir");
+    assert!(
+        !runtime.exists(),
+        "refused MCP must not create a runtime dir"
+    );
 }
 
 #[test]

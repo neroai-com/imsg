@@ -6,21 +6,56 @@ use std::env;
 use std::process::ExitCode;
 
 fn print_grant_preview(draft: &serde_json::Value) {
-    let preview = draft.get("preview").cloned().unwrap_or(serde_json::Value::Null);
-    let recipients = preview
-        .get("recipients")
+    let preview = draft
+        .get("preview")
         .cloned()
-        .unwrap_or(serde_json::json!([]));
-    let body = preview.get("body").cloned().unwrap_or(serde_json::Value::Null);
+        .unwrap_or(serde_json::Value::Null);
     eprintln!("Send draft preview (no secrets):");
-    eprintln!("  recipient: {recipients}");
-    eprintln!("  body: {body}");
-    if let Some(attachments) = preview.get("attachments").and_then(|v| v.as_array()) {
-        if attachments.is_empty() {
-            eprintln!("  attachments: none");
-        } else {
+    eprintln!("  recipients:");
+    match preview.get("recipients").and_then(|v| v.as_array()) {
+        Some(recipients) if !recipients.is_empty() => {
+            for recipient in recipients {
+                let text = recipient
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| recipient.to_string());
+                eprintln!("    {text}");
+            }
+        }
+        _ => eprintln!("    (none)"),
+    }
+    let body = preview.get("body").and_then(|v| v.as_str()).unwrap_or("");
+    eprintln!("  body:");
+    eprintln!("{body}");
+    let subject = preview
+        .get("subject")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    eprintln!("  subject:");
+    eprintln!("{subject}");
+    if let Some(action) = preview.get("action").and_then(|v| v.as_str()) {
+        eprintln!("  action: {action}");
+    }
+    if let Some(file_ref) = preview.get("file_ref").and_then(|v| v.as_str()) {
+        eprintln!("  file_ref: {file_ref}");
+    }
+    if let Some(file_sha256) = preview.get("file_sha256").and_then(|v| v.as_str()) {
+        eprintln!("  file_sha256: {file_sha256}");
+    }
+    if let Some(caption) = preview.get("caption").and_then(|v| v.as_str()) {
+        eprintln!("  caption:");
+        eprintln!("{caption}");
+    }
+    if let Some(payload) = preview.get("payload") {
+        eprintln!("  payload: {payload}");
+    }
+    match preview.get("attachments").and_then(|v| v.as_array()) {
+        Some(attachments) if !attachments.is_empty() => {
             for att in attachments {
-                let name = att.get("name").and_then(|v| v.as_str()).unwrap_or("attachment");
+                let name = att
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("attachment");
                 let size = att
                     .get("size")
                     .and_then(|v| v.as_u64())
@@ -29,6 +64,7 @@ fn print_grant_preview(draft: &serde_json::Value) {
                 eprintln!("  attachment: {name} ({size} bytes)");
             }
         }
+        _ => eprintln!("  attachments: none"),
     }
 }
 
@@ -58,6 +94,13 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if args.first().map(String::as_str) == Some("grant-send") {
+        use std::io::IsTerminal;
+        if !std::io::stdin().is_terminal() {
+            eprintln!(
+                "IMSG_APPROVAL_REQUIRED: send approvals require an interactive terminal; run `imsgd grant-send` on a terminal"
+            );
+            return ExitCode::from(1);
+        }
         args.remove(0);
         let Some(draft_id) = args.first() else {
             eprintln!("usage: imsgd grant-send <draft_id>");
@@ -142,11 +185,7 @@ fn main() -> ExitCode {
         }
         Err(e) => {
             eprintln!("{e}");
-            if e.body.code == "IMSG_STATE_LOCKED" {
-                ExitCode::from(1)
-            } else {
-                ExitCode::from(1)
-            }
+            ExitCode::from(1)
         }
     }
 }
