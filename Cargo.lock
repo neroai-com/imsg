@@ -710,6 +710,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "imsg-mcp"
+version = "0.2.0"
+dependencies = [
+ "imsgd",
+ "rustix",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "imsgd"
+version = "0.2.0"
+dependencies = [
+ "hex",
+ "imsg",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "url",
+]
+
+[[package]]
 name = "indexmap"
 version = "2.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

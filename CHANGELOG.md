@@ -15,6 +15,18 @@ All notable changes to `imsg` are documented in this file.
 - BAA signer URLs are parsed once with the WHATWG `url` crate and the same parsed URL is used for the HTTP request. Backslash authorities and non-loopback lookalikes are rejected. Loopback checks use `IpAddr::is_loopback()` or an exact `localhost` match.
 - Login and registration circuit breakers cover `imsg twofa`, fail closed when `attempt_ledger.json` is missing or corrupt after `client.json` or `ids_cert.der` exists, and replace reusable environment overrides with single-use `0600` approval files created by interactive `imsg approve`. Leftover override environment variables are refused. `listen --auto-renew` uses a dedicated non-force renewal path that cannot register a fresh identity. `imsgd`, MCP, xrust, and SaaS workers must never create approval files.
 
+### Added
+
+- `imsgd` account daemon (`bins/imsgd`): one process per state directory, `StateDirLock`, Unix-socket JSON-RPC, peer-uid authentication, redacted event log, and reuse of the PR #2 attempt ledger. `imsg-mcp` (`bins/imsg-mcp`) is a stdio MCP front end with read-only tools, approval-gated sends, resources, and structured error codes. See `docs/17-imsgd-and-imsg-mcp.md`.
+- `imsgd` and `imsg-mcp` expose no force-register method. The daemon registrar trait has `renew` only. Forced registration stays on the interactive operator CLI.
+- `imsgd` and `imsg-mcp` never call, wrap, or re-export `imsg` approval-writing functions and never create `imsg approve` files. A golden-rule source scan fails if either crate's `src/` or `build.rs` mentions the CLI approval writers or force-register entry points. Send-grant files are consumed with the same nofollow, mode, owner, expiry-cap, and rename-then-unlink checks as operator approvals.
+- Daemon start calls `setsid()` and redirects stdin to `/dev/null` so `is_terminal()` is false. `imsg-mcp` refuses to start when stdin is a terminal, because stdio MCP must keep the JSON-RPC pipe.
+- Send-grant files are bound to action, serial, and draft hash. Unimplemented mutation tools return `IMSG_COURIER_OFFLINE` before consuming an approval. `Daemon::call` is crate-private so a linking crate cannot set the operator channel.
+- `imsgd grant-send` shows a secret-free draft preview and requires TTY confirmation. Grant directories must be `0700`, owned by the daemon user, and outside `/tmp`. Daemon start purges expired grants and leftover consumed grant files.
+- An unsafe `XDG_RUNTIME_DIR` (under `/tmp` or world-writable) falls back to `<state_dir>/run` rather than placing the socket there. The fallback is refused when the state directory is unowned, under `/tmp`, or under a world-writable parent.
+- `imsgd grant-send` prints every recipient, the full body, `subject`, and each attachment name and size, and mints only after `y`. Stale-grant purge runs after the state lock, keeps unexpired grants, renames a corrupt grant aside, and logs only a count.
+- `send_message`, `send_attachment`, and loopback verify return `IMSG_COURIER_OFFLINE` before consuming an approval when the courier is unavailable. Grant field checks use constant-time comparison. Runtime and grant directories under `/var/tmp` or `/dev/shm` are refused.
+
 ## [0.2.0] - 2026-12-28
 
 ### Added

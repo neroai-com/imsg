@@ -4,6 +4,8 @@ members = [
     "crates/apple-adi",
     "crates/apple-nac",
     "bins/clearadi-server",
+    "bins/imsgd",
+    "bins/imsg-mcp",
 ]
 resolver = "2"
 

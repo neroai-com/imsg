@@ -1,0 +1,1044 @@
+//! State, runtime, inbox, and outbox path resolution plus start-up checks.
+
+use crate::error::{DaemonError, Result};
+use imsg::store::LocalStore;
+use std::path::{Path, PathBuf};
+
+const SECRET_FILES: &[&str] = &[
+    "config.json",
+    "device.json",
+    "direct-state.json",
+    "client.json",
+    "ids_auth.json",
+    "push_identity.json",
+    "ids_cert.der",
+    "ids_key.der",
+    "ngm_identity.json",
+    "store.json",
+    "attempt_ledger.json",
+    "sync_token",
+    "push_token.bin",
+    "pcs_messages3.bin",
+];
+
+/// Resolve the state directory the same way the CLI does.
+pub fn resolve_state_dir() -> Result<PathBuf> {
+    for var in ["IMSG_STATE_DIR", "LIVE_STATE_DIR"] {
+        if let Ok(explicit) = std::env::var(var) {
+            if !explicit.trim().is_empty() {
+                return Ok(PathBuf::from(explicit));
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let legacy = PathBuf::from(&home).join(".imsg-state");
+        if legacy.exists() {
+            return Ok(legacy);
+        }
+    }
+    LocalStore::default_state_dir()
+        .map_err(|e| DaemonError::new("IMSG_NOT_CONFIGURED", e.to_string(), false))
+}
+
+/// Runtime directory for the Unix socket. Never `/tmp`.
+pub fn resolve_runtime_dir(state_dir: &Path) -> Result<PathBuf> {
+    if let Ok(explicit) = std::env::var("IMSG_RUNTIME_DIR") {
+        if !explicit.trim().is_empty() {
+            let dir = PathBuf::from(explicit);
+            refuse_unsafe_runtime_dir(&dir)?;
+            return Ok(dir);
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
+        if !xdg.trim().is_empty() {
+            return runtime_dir_from_xdg(state_dir, Path::new(&xdg));
+        }
+    }
+    refuse_state_dir_for_runtime(state_dir)?;
+    Ok(state_dir.join("run"))
+}
+
+/// Use `$XDG_RUNTIME_DIR/imsg` only when that directory is safe.
+/// If `XDG_RUNTIME_DIR` itself, or the `imsg` child, is under `/tmp` or
+/// world-writable, fall back to `state_dir/run`. The fallback is refused
+/// when the state directory is unowned, under `/tmp`, or has a
+/// world-writable parent.
+fn runtime_dir_from_xdg(state_dir: &Path, xdg: &Path) -> Result<PathBuf> {
+    let candidate = xdg.join("imsg");
+    if refuse_unsafe_runtime_dir(xdg).is_err() || refuse_unsafe_runtime_dir(&candidate).is_err() {
+        refuse_state_dir_for_runtime(state_dir)?;
+        let fallback = state_dir.join("run");
+        refuse_unsafe_runtime_dir(&fallback)?;
+        return Ok(fallback);
+    }
+    Ok(candidate)
+}
+
+/// State directory used for the socket fallback must be owned by the
+/// daemon user, outside `/tmp`, and not sit under a world-writable parent.
+pub fn refuse_state_dir_for_runtime(state_dir: &Path) -> Result<()> {
+    if path_is_under_tmp(state_dir)
+        || state_dir
+            .canonicalize()
+            .ok()
+            .is_some_and(|p| path_is_under_tmp(&p))
+    {
+        return Err(DaemonError::new(
+            "IMSG_INVALID_ARGUMENT",
+            "state directory must not be under /tmp",
+            false,
+        ));
+    }
+    if state_dir.exists() {
+        refuse_grant_dir(state_dir)?;
+    }
+    refuse_ancestors(state_dir)
+}
+
+/// Injected ancestor metadata check. World-writable is allowed only with the
+/// sticky bit, and the owner must be root or the daemon UID.
+pub fn refuse_ancestor_meta(uid: u32, mode: u32, daemon_uid: u32) -> Result<()> {
+    if uid != 0 && uid != daemon_uid {
+        return Err(DaemonError::new(
+            "IMSG_INVALID_ARGUMENT",
+            "directory ancestor is not owned by root or the daemon user",
+            false,
+        ));
+    }
+    if mode & 0o002 != 0 && mode & 0o1000 == 0 {
+        return Err(DaemonError::new(
+            "IMSG_INVALID_ARGUMENT",
+            "directory ancestor is world-writable without the sticky bit",
+            false,
+        ));
+    }
+    Ok(())
+}
+
+/// One injected ancestor observation. Only `NotFound` is skipped.
+#[derive(Clone, Copy, Debug)]
+pub enum AncestorStep {
+    Verified { uid: u32, mode: u32 },
+    NotFound,
+    PermissionDenied,
+    CanonicalizeFailed,
+}
+
+/// Evaluate injected ancestor observations. Zero verified ancestors is a refusal.
+pub fn refuse_ancestor_steps(steps: &[AncestorStep], daemon_uid: u32) -> Result<()> {
+    let mut verified = 0usize;
+    for step in steps {
+        match step {
+            AncestorStep::NotFound => {}
+            AncestorStep::PermissionDenied => {
+                return Err(DaemonError::new(
+                    "IMSG_INVALID_ARGUMENT",
+                    "ancestor stat failed: permission denied",
+                    false,
+                ));
+            }
+            AncestorStep::CanonicalizeFailed => {
+                return Err(DaemonError::new(
+                    "IMSG_INVALID_ARGUMENT",
+                    "ancestor canonicalize failed",
+                    false,
+                ));
+            }
+            AncestorStep::Verified { uid, mode } => {
+                refuse_ancestor_meta(*uid, *mode, daemon_uid)?;
+                verified += 1;
+            }
+        }
+    }
+    if verified == 0 {
+        return Err(DaemonError::new(
+            "IMSG_INVALID_ARGUMENT",
+            "no ancestor could be verified",
+            false,
+        ));
+    }
+    Ok(())
+}
+
+fn stat_ancestor(path: &Path) -> Result<Option<std::fs::Metadata>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(DaemonError::new(
+            "IMSG_INVALID_ARGUMENT",
+            format!("stat ancestor {}: {err}", path.display()),
+            false,
+        )),
+    }
+}
+
+fn canonicalize_ancestor(path: &Path) -> Result<PathBuf> {
+    path.canonicalize().map_err(|err| {
+        DaemonError::new(
+            "IMSG_INVALID_ARGUMENT",
+            format!("canonicalize {}: {err}", path.display()),
+            false,
+        )
+    })
+}
+
+/// Walk every ancestor of `dir` after canonicalize. Fail closed.
+pub fn refuse_ancestors(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let daemon_uid = rustix::process::geteuid().as_raw();
+    let start = match stat_ancestor(dir)? {
+        Some(_) => canonicalize_ancestor(dir)?,
+        None => dir.to_path_buf(),
+    };
+    let mut cursor = start;
+    if !cursor.pop() {
+        return Err(DaemonError::new(
+            "IMSG_INVALID_ARGUMENT",
+            "no ancestor could be verified",
+            false,
+        ));
+    }
+    let mut steps = Vec::new();
+    loop {
+        match stat_ancestor(&cursor)? {
+            None => {
+                steps.push(AncestorStep::NotFound);
+                if !cursor.pop() {
+                    break;
+                }
+            }
+            Some(_) => {
+                let canon = canonicalize_ancestor(&cursor)?;
+                for ancestor in canon.ancestors() {
+                    if ancestor.as_os_str().is_empty() {
+                        continue;
+                    }
+                    let meta = stat_ancestor(ancestor)?.ok_or_else(|| {
+                        DaemonError::new(
+                            "IMSG_INVALID_ARGUMENT",
+                            format!("ancestor {} disappeared", ancestor.display()),
+                            false,
+                        )
+                    })?;
+                    steps.push(AncestorStep::Verified {
+                        uid: meta.uid(),
+                        mode: meta.mode(),
+                    });
+                }
+                break;
+            }
+        }
+    }
+    refuse_ancestor_steps(&steps, daemon_uid)
+}
+
+/// Render the grant-send preview, then sanitize the whole string once.
+pub fn format_grant_preview(draft: &serde_json::Value) -> String {
+    let preview = draft
+        .get("preview")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    let mut out = String::from("Send draft preview (no secrets):\n  recipients:\n");
+    match preview.get("recipients").and_then(|v| v.as_array()) {
+        Some(recipients) if !recipients.is_empty() => {
+            for recipient in recipients {
+                let text = recipient
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| recipient.to_string());
+                out.push_str("    ");
+                out.push_str(&text);
+                out.push('\n');
+            }
+        }
+        _ => out.push_str("    (none)\n"),
+    }
+    let body = preview.get("body").and_then(|v| v.as_str()).unwrap_or("");
+    out.push_str("  body:\n");
+    out.push_str(body);
+    out.push('\n');
+    let subject = preview
+        .get("subject")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    out.push_str("  subject:\n");
+    out.push_str(subject);
+    out.push('\n');
+    if let Some(action) = preview.get("action").and_then(|v| v.as_str()) {
+        out.push_str("  action: ");
+        out.push_str(action);
+        out.push('\n');
+    }
+    if let Some(file_ref) = preview.get("file_ref").and_then(|v| v.as_str()) {
+        out.push_str("  file_ref: ");
+        out.push_str(file_ref);
+        out.push('\n');
+    }
+    if let Some(file_sha256) = preview.get("file_sha256").and_then(|v| v.as_str()) {
+        out.push_str("  file_sha256: ");
+        out.push_str(file_sha256);
+        out.push('\n');
+    }
+    if let Some(caption) = preview.get("caption").and_then(|v| v.as_str()) {
+        out.push_str("  caption:\n");
+        out.push_str(caption);
+        out.push('\n');
+    }
+    if let Some(payload) = preview.get("payload") {
+        out.push_str("  payload: ");
+        push_preview_value(&mut out, payload);
+        out.push('\n');
+    }
+    match preview.get("attachments").and_then(|v| v.as_array()) {
+        Some(attachments) if !attachments.is_empty() => {
+            for att in attachments {
+                let name = att
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("attachment");
+                let size = att
+                    .get("size")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "unknown".into());
+                out.push_str("  attachment: ");
+                out.push_str(name);
+                out.push_str(" (");
+                out.push_str(&size);
+                out.push_str(" bytes)\n");
+            }
+        }
+        _ => out.push_str("  attachments: none\n"),
+    }
+    escape_preview_text(&out)
+}
+
+fn push_preview_value(out: &mut String, value: &serde_json::Value) {
+    match value {
+        serde_json::Value::String(text) => out.push_str(text),
+        serde_json::Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                push_preview_value(out, item);
+            }
+            out.push(']');
+        }
+        serde_json::Value::Object(map) => {
+            out.push('{');
+            for (i, (key, item)) in map.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(key);
+                out.push_str(": ");
+                push_preview_value(out, item);
+            }
+            out.push('}');
+        }
+        other => out.push_str(&other.to_string()),
+    }
+}
+
+fn is_bidi_or_separator(code: u32) -> bool {
+    matches!(
+        code,
+        0x061C | 0x200E | 0x200F | 0x2028 | 0x2029 | 0x202A..=0x202E | 0x2066..=0x2069
+    )
+}
+
+/// Replace C0 (except newline), DEL, C1, and bidi/format controls so a grant
+/// preview cannot emit terminal or direction-changing sequences.
+pub fn escape_preview_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        let code = ch as u32;
+        let c0 = code <= 0x1f && ch != '\n';
+        let del = code == 0x7f;
+        let c1 = (0x80..=0x9f).contains(&code);
+        if c0 || del || c1 {
+            out.push_str(&format!("\\x{code:02x}"));
+        } else if is_bidi_or_separator(code) {
+            out.push_str(&format!("\\u{{{code:04X}}}"));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn refuse_unsafe_runtime_dir(dir: &Path) -> Result<()> {
+    let raw = dir.to_path_buf();
+    let canon = dir.canonicalize().unwrap_or(raw);
+    if path_is_under_tmp(&canon) || path_is_under_tmp(dir) {
+        return Err(DaemonError::new(
+            "IMSG_INVALID_ARGUMENT",
+            "runtime directory must not be under /tmp",
+            false,
+        ));
+    }
+    if dir.exists() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dir)
+            .map_err(|e| {
+                DaemonError::new(
+                    "IMSG_INVALID_ARGUMENT",
+                    format!("stat runtime dir: {e}"),
+                    false,
+                )
+            })?
+            .permissions()
+            .mode();
+        if mode & 0o002 != 0 {
+            return Err(DaemonError::new(
+                "IMSG_INVALID_ARGUMENT",
+                "runtime directory is world-writable",
+                false,
+            ));
+        }
+    }
+    refuse_ancestors(dir)?;
+    Ok(())
+}
+
+/// Grant files live in the state directory. Refuse a grant directory that is
+/// not `0700`, not owned by this process, or sits under `/tmp`.
+pub fn refuse_grant_dir(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let canon = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    if path_is_under_tmp(&canon) || path_is_under_tmp(dir) {
+        return Err(DaemonError::new(
+            "IMSG_INVALID_ARGUMENT",
+            "grant directory must not be under /tmp",
+            false,
+        ));
+    }
+    let meta = std::fs::symlink_metadata(dir).map_err(|e| {
+        DaemonError::new(
+            "IMSG_INVALID_ARGUMENT",
+            format!("stat grant directory {}: {e}", dir.display()),
+            false,
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(DaemonError::new(
+            "IMSG_INVALID_ARGUMENT",
+            "grant directory must be a real directory",
+            false,
+        ));
+    }
+    if meta.permissions().mode() & 0o777 != 0o700 {
+        return Err(DaemonError::new(
+            "IMSG_INVALID_ARGUMENT",
+            format!(
+                "grant directory {} must be 0700 (got {:o})",
+                dir.display(),
+                meta.permissions().mode() & 0o777
+            ),
+            false,
+        ));
+    }
+    let euid = rustix::process::geteuid().as_raw();
+    if meta.uid() != euid {
+        return Err(DaemonError::new(
+            "IMSG_INVALID_ARGUMENT",
+            "state directory is not owned by the daemon user",
+            false,
+        ));
+    }
+    refuse_ancestors(dir)?;
+    Ok(())
+}
+
+fn path_is_under_tmp(path: &Path) -> bool {
+    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    path_is_under_tmp_root(path) || path_is_under_tmp_root(&canon)
+}
+
+fn path_is_under_tmp_root(path: &Path) -> bool {
+    const ROOTS: &[&str] = &[
+        "/tmp",
+        "/private/tmp",
+        "/var/tmp",
+        "/private/var/tmp",
+        "/dev/shm",
+    ];
+    ROOTS
+        .iter()
+        .any(|root| path == Path::new(root) || path.starts_with(format!("{root}/")))
+}
+
+pub fn socket_path(runtime_dir: &Path) -> PathBuf {
+    runtime_dir.join("imsgd.sock")
+}
+
+pub fn inbox_dir(state_dir: &Path) -> PathBuf {
+    std::env::var("IMSG_INBOX")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state_dir.join("inbox"))
+}
+
+pub fn outbox_dir(state_dir: &Path) -> PathBuf {
+    std::env::var("IMSG_OUTBOX")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state_dir.join("outbox"))
+}
+
+pub fn ensure_dir_0700(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        if !dir.exists() {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .map_err(|e| {
+                    DaemonError::new("IMSG_INVALID_ARGUMENT", format!("create dir: {e}"), false)
+                })?;
+        }
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(|e| {
+            DaemonError::new("IMSG_INVALID_ARGUMENT", format!("chmod 0700: {e}"), false)
+        })?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir).map_err(|e| {
+            DaemonError::new("IMSG_INVALID_ARGUMENT", format!("create dir: {e}"), false)
+        })?;
+    }
+    Ok(())
+}
+
+/// Refuse to start when the state directory sits inside a Git work tree.
+pub fn refuse_git_work_tree(state_dir: &Path) -> Result<()> {
+    let mut cur = if state_dir.exists() {
+        state_dir
+            .canonicalize()
+            .unwrap_or_else(|_| state_dir.to_path_buf())
+    } else {
+        state_dir.to_path_buf()
+    };
+    loop {
+        if cur.join(".git").exists() {
+            return Err(DaemonError::new(
+                "IMSG_INVALID_ARGUMENT",
+                "state directory is inside a Git work tree; refusing to start",
+                false,
+            ));
+        }
+        if !cur.pop() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Refuse group/other-readable secret files (F-3).
+pub fn verify_secret_modes(state_dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if !state_dir.exists() {
+            return Ok(());
+        }
+        let entries = std::fs::read_dir(state_dir).map_err(|e| {
+            DaemonError::new(
+                "IMSG_INVALID_ARGUMENT",
+                format!("read state dir: {e}"),
+                false,
+            )
+        })?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if meta.file_type().is_symlink() {
+                return Err(DaemonError::new(
+                    "IMSG_INVALID_ARGUMENT",
+                    format!("refusing symlink in state directory ({name})"),
+                    false,
+                ));
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            let mode = meta.permissions().mode() & 0o777;
+            let secret = SECRET_FILES.iter().any(|s| *s == name.as_ref())
+                || name.starts_with("approval-")
+                || name.ends_with(".der")
+                || name.ends_with(".pem");
+            if secret && mode & 0o077 != 0 {
+                return Err(DaemonError::new(
+                    "IMSG_INVALID_ARGUMENT",
+                    format!("secret file {name} is group/other accessible (mode {mode:04o})"),
+                    false,
+                ));
+            }
+        }
+    }
+    let _ = SECRET_FILES;
+    Ok(())
+}
+
+/// F-1: reject non-loopback `http://` BAA signer URLs at daemon start.
+pub fn validate_baa_url_if_configured(state_dir: &Path) -> Result<()> {
+    let cfg_path = state_dir.join("config.json");
+    let Ok(text) = std::fs::read_to_string(&cfg_path) else {
+        return Ok(());
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Ok(());
+    };
+    let Some(url) = value.get("baa_url").and_then(|v| v.as_str()) else {
+        return Ok(());
+    };
+    if url.trim().is_empty() {
+        return Ok(());
+    }
+    validate_baa_http_url(url)
+}
+
+pub fn validate_baa_http_url(url: &str) -> Result<()> {
+    if url.contains('\\') {
+        return Err(DaemonError::new(
+            "IMSG_BAA_SIGNER_INSECURE_URL",
+            "BAA signer URL contains a backslash; refusing ambiguous authority parsing",
+            false,
+        ));
+    }
+    let parsed = url::Url::parse(url.trim()).map_err(|_| {
+        DaemonError::new(
+            "IMSG_BAA_SIGNER_INSECURE_URL",
+            "BAA signer URL is not a valid http(s) URL",
+            false,
+        )
+    })?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(DaemonError::new(
+            "IMSG_BAA_SIGNER_INSECURE_URL",
+            "BAA signer URL must not include userinfo",
+            false,
+        ));
+    }
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" => {
+            if is_loopback_url(&parsed) {
+                Ok(())
+            } else {
+                Err(DaemonError::new(
+                    "IMSG_BAA_SIGNER_INSECURE_URL",
+                    "http:// BAA signer URLs are allowed only for loopback hosts",
+                    false,
+                ))
+            }
+        }
+        _ => Err(DaemonError::new(
+            "IMSG_BAA_SIGNER_INSECURE_URL",
+            "BAA signer URL must use http:// (loopback only) or https://",
+            false,
+        )),
+    }
+}
+
+fn is_loopback_url(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
+}
+
+/// Confine `file_ref` to `root` after canonicalization.
+pub fn confine_to_dir(root: &Path, file_ref: &str) -> Result<PathBuf> {
+    ensure_dir_0700(root)?;
+    let candidate = {
+        let p = PathBuf::from(file_ref);
+        if p.is_absolute() {
+            p
+        } else {
+            root.join(p)
+        }
+    };
+    let root_canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let canon = candidate.canonicalize().map_err(|_| {
+        DaemonError::new(
+            "IMSG_PATH_NOT_ALLOWED",
+            "file_ref does not resolve inside the allow-listed directory",
+            false,
+        )
+    })?;
+    if !canon.starts_with(&root_canon) {
+        return Err(DaemonError::new(
+            "IMSG_PATH_NOT_ALLOWED",
+            "file_ref is outside the allow-listed directory",
+            false,
+        ));
+    }
+    Ok(canon)
+}
+
+pub fn sanitize_filename(name: &str) -> String {
+    let Some(base) = name.rsplit(['/', '\\']).find(|seg| !seg.is_empty()) else {
+        return "attachment.bin".to_string();
+    };
+    let sanitized: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = sanitized.trim_start_matches('.');
+    if trimmed.is_empty() || trimmed.chars().all(|c| c == '.' || c == '_') {
+        return "attachment.bin".to_string();
+    }
+    trimmed[..trimmed.len().min(128)].to_string()
+}
+
+pub fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn unix_now_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn unsafe_xdg_runtime_dir_falls_back_to_state_run() {
+        let root = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".into()))
+            .join(".cache")
+            .join("imsgd-tests");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let state = root.join(format!("xdg-fallback-state-{nanos}-{}", std::process::id()));
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let tmp_xdg = PathBuf::from(format!(
+            "/tmp/xdg-test-imsg-fallback-{nanos}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp_xdg).unwrap();
+        std::fs::set_permissions(&tmp_xdg, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let chosen = runtime_dir_from_xdg(&state, &tmp_xdg).unwrap();
+        assert_eq!(chosen, state.join("run"));
+        let _ = std::fs::remove_dir_all(&tmp_xdg);
+
+        let writable = root.join(format!("xdg-world-writable-{nanos}-{}", std::process::id()));
+        std::fs::create_dir_all(&writable).unwrap();
+        std::fs::set_permissions(&writable, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let chosen = runtime_dir_from_xdg(&state, &writable).unwrap();
+        assert_eq!(chosen, state.join("run"));
+
+        let safe = root.join(format!("xdg-safe-{nanos}-{}", std::process::id()));
+        std::fs::create_dir_all(&safe).unwrap();
+        std::fs::set_permissions(&safe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let chosen = runtime_dir_from_xdg(&state, &safe).unwrap();
+        assert_eq!(chosen, safe.join("imsg"));
+
+        let tmp_xdg_again = PathBuf::from(format!(
+            "/tmp/xdg-test-imsg-fallback-again-{nanos}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp_xdg_again).unwrap();
+        std::fs::set_permissions(&tmp_xdg_again, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let tmp_state = PathBuf::from(format!(
+            "/tmp/imsgd-xdg-fallback-state-{nanos}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp_state).unwrap();
+        std::fs::set_permissions(&tmp_state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let err = runtime_dir_from_xdg(&tmp_state, &tmp_xdg_again).unwrap_err();
+        assert!(err.body.message.contains("/tmp"));
+        let _ = std::fs::remove_dir_all(&tmp_state);
+        let _ = std::fs::remove_dir_all(&tmp_xdg_again);
+
+        let ww_parent = root.join(format!("xdg-ww-parent-{nanos}-{}", std::process::id()));
+        std::fs::create_dir_all(&ww_parent).unwrap();
+        std::fs::set_permissions(&ww_parent, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let ww_state = ww_parent.join("state");
+        std::fs::create_dir_all(&ww_state).unwrap();
+        std::fs::set_permissions(&ww_state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let tmp_xdg_ww = PathBuf::from(format!(
+            "/tmp/xdg-test-imsg-ww-{nanos}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp_xdg_ww).unwrap();
+        std::fs::set_permissions(&tmp_xdg_ww, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let err = runtime_dir_from_xdg(&ww_state, &tmp_xdg_ww).unwrap_err();
+        assert!(err.body.message.contains("world-writable"));
+        let _ = std::fs::set_permissions(&ww_parent, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::remove_dir_all(&ww_parent);
+        let _ = std::fs::remove_dir_all(&tmp_xdg_ww);
+    }
+
+    #[test]
+    fn tmp_detection_covers_var_tmp_and_dev_shm() {
+        assert!(path_is_under_tmp(Path::new("/tmp")));
+        assert!(path_is_under_tmp(Path::new("/tmp/imsg-runtime")));
+        assert!(path_is_under_tmp(Path::new("/var/tmp")));
+        assert!(path_is_under_tmp(Path::new("/var/tmp/imsg-runtime")));
+        assert!(path_is_under_tmp(Path::new("/dev/shm")));
+        assert!(path_is_under_tmp(Path::new("/dev/shm/imsg-runtime")));
+        assert!(!path_is_under_tmp(Path::new(
+            "/home/ubuntu/.cache/imsgd-tests"
+        )));
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        for root in ["/var/tmp", "/dev/shm"] {
+            if !Path::new(root).is_dir() {
+                continue;
+            }
+            let dir = PathBuf::from(format!(
+                "{root}/imsgd-tmp-detect-{nanos}-{}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let err = refuse_grant_dir(&dir).unwrap_err();
+            assert_eq!(err.body.code, "IMSG_INVALID_ARGUMENT");
+            assert!(
+                err.body.message.contains("/tmp"),
+                "{}: {}",
+                dir.display(),
+                err.body.message
+            );
+            let canon = dir.canonicalize().unwrap();
+            assert!(path_is_under_tmp(&canon), "{}", canon.display());
+
+            let link_root =
+                PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".into()))
+                    .join(".cache")
+                    .join("imsgd-tests");
+            std::fs::create_dir_all(&link_root).unwrap();
+            std::fs::set_permissions(&link_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let link = link_root.join(format!("tmp-link-{nanos}-{}", std::process::id()));
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(&dir, &link).unwrap();
+            assert!(
+                path_is_under_tmp(&link),
+                "canonicalized symlink {} must count as under {root}",
+                link.display()
+            );
+            let err = refuse_grant_dir(&link).unwrap_err();
+            assert_eq!(err.body.code, "IMSG_INVALID_ARGUMENT");
+            let _ = std::fs::remove_file(&link);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn ancestor_metadata_refuses_world_writable_without_sticky_or_foreign_owner() {
+        let daemon = 1000;
+        refuse_ancestor_meta(0, 0o755, daemon).unwrap();
+        refuse_ancestor_meta(daemon, 0o700, daemon).unwrap();
+        refuse_ancestor_meta(0, 0o1777, daemon).unwrap();
+        let world = refuse_ancestor_meta(daemon, 0o777, daemon).unwrap_err();
+        assert!(
+            world.body.message.contains("world-writable"),
+            "{}",
+            world.body.message
+        );
+        let foreign = refuse_ancestor_meta(daemon + 1, 0o755, daemon).unwrap_err();
+        assert!(
+            foreign.body.message.contains("owned"),
+            "{}",
+            foreign.body.message
+        );
+    }
+
+    #[test]
+    fn grant_dir_refuses_world_writable_grandparent() {
+        let root = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".into()))
+            .join(".cache")
+            .join("imsgd-tests");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let grand = root.join(format!("ww-grand-{nanos}-{}", std::process::id()));
+        let parent = grand.join("parent");
+        let dir = parent.join("state");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&grand, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let err = refuse_grant_dir(&dir).unwrap_err();
+        let _ = std::fs::set_permissions(&grand, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::remove_dir_all(&grand);
+        assert_eq!(err.body.code, "IMSG_INVALID_ARGUMENT");
+        assert!(
+            err.body.message.contains("world-writable"),
+            "{}",
+            err.body.message
+        );
+    }
+
+    #[test]
+    fn preview_escape_replaces_c0_del_and_c1() {
+        let raw = "ok\u{1b}[31mred\r\u{7f}\u{9b}end\nkeep";
+        let escaped = escape_preview_text(raw);
+        assert!(!escaped.contains('\u{1b}'), "{escaped:?}");
+        assert!(!escaped.contains('\r'), "{escaped:?}");
+        assert!(!escaped.contains('\u{7f}'), "{escaped:?}");
+        assert!(!escaped.contains('\u{9b}'), "{escaped:?}");
+        assert!(escaped.contains('\n'), "{escaped:?}");
+        assert!(escaped.contains("keep"), "{escaped:?}");
+    }
+
+    #[test]
+    fn grant_preview_sanitizes_the_whole_string_once() {
+        let draft = serde_json::json!({
+            "preview": {
+                "recipients": ["tel:+15550100\u{1b}[31m\r"],
+                "body": "body\u{1b}[0m\r\u{9b}",
+                "subject": "sub\rject\u{1b}",
+                "action": "send_message\u{1b}[31m\r\u{9b}",
+                "file_ref": "note\r.txt",
+                "file_sha256": "abcd\u{1b}[31m\r\u{9b}",
+                "caption": "cap\rtion",
+                "payload": {"text": "pay\u{1b}[31m\rload\u{9b}"},
+                "attachments": [{"name": "att\u{1b}\r\u{9b}.bin", "size": 4}]
+            }
+        });
+        let printed = format_grant_preview(&draft);
+        assert!(!printed.as_bytes().contains(&0x1b), "{printed:?}");
+        assert!(!printed.contains('\r'), "{printed:?}");
+        assert!(!printed.contains('\u{9b}'), "{printed:?}");
+        assert!(!printed.contains('\u{7f}'), "{printed:?}");
+        assert!(printed.contains("send_message"), "{printed:?}");
+        assert!(printed.contains("abcd"), "{printed:?}");
+        assert!(printed.contains("payload"), "{printed:?}");
+    }
+
+    #[test]
+    fn preview_escape_renders_each_bidi_and_separator_class() {
+        let classes: &[(&str, char)] = &[
+            ("bidi-202a-202e", '\u{202A}'),
+            ("bidi-202a-202e", '\u{202E}'),
+            ("isolate-2066-2069", '\u{2066}'),
+            ("isolate-2066-2069", '\u{2069}'),
+            ("mark-200e", '\u{200E}'),
+            ("mark-200f", '\u{200F}'),
+            ("mark-061c", '\u{061C}'),
+            ("sep-2028", '\u{2028}'),
+            ("sep-2029", '\u{2029}'),
+        ];
+        for (class, ch) in classes {
+            let raw = format!("left{ch}right");
+            let escaped = escape_preview_text(&raw);
+            assert!(!escaped.contains(*ch), "{class}: {escaped:?}");
+            let visible = format!("\\u{{{:04X}}}", *ch as u32);
+            assert!(escaped.contains(&visible), "{class}: {escaped:?}");
+        }
+        let draft = serde_json::json!({
+            "preview": {
+                "action": "send\u{202E}message",
+                "payload": {"text": "pay\u{2066}load\u{2028}"}
+            }
+        });
+        let printed = format_grant_preview(&draft);
+        assert!(!printed.contains('\u{202E}'), "{printed:?}");
+        assert!(!printed.contains('\u{2066}'), "{printed:?}");
+        assert!(!printed.contains('\u{2028}'), "{printed:?}");
+        assert!(printed.contains("\\u{202E}"), "{printed:?}");
+        assert!(printed.contains("\\u{2066}"), "{printed:?}");
+        assert!(printed.contains("\\u{2028}"), "{printed:?}");
+    }
+
+    #[test]
+    fn ancestor_steps_fail_closed_on_injected_errors() {
+        let daemon = 1000;
+        refuse_ancestor_steps(
+            &[
+                AncestorStep::NotFound,
+                AncestorStep::Verified {
+                    uid: 0,
+                    mode: 0o755,
+                },
+            ],
+            daemon,
+        )
+        .unwrap();
+        let denied = refuse_ancestor_steps(&[AncestorStep::PermissionDenied], daemon).unwrap_err();
+        assert!(denied.body.message.contains("permission denied"));
+        let canon = refuse_ancestor_steps(&[AncestorStep::CanonicalizeFailed], daemon).unwrap_err();
+        assert!(canon.body.message.contains("canonicalize"));
+        let none = refuse_ancestor_steps(&[AncestorStep::NotFound], daemon).unwrap_err();
+        assert!(none.body.message.contains("no ancestor"));
+        let empty = refuse_ancestor_steps(&[], daemon).unwrap_err();
+        assert!(empty.body.message.contains("no ancestor"));
+    }
+
+    #[test]
+    fn refuse_ancestors_fails_closed_on_permission_and_canonicalize_errors() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let root = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".into()))
+            .join(".cache")
+            .join("imsgd-tests");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let parent = root.join(format!("anc-deny-{nanos}-{}", std::process::id()));
+        let child = parent.join("state");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let denied = refuse_ancestors(&child);
+        let _ = std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::remove_dir_all(&parent);
+        let denied = denied.unwrap_err();
+        assert_eq!(denied.body.code, "IMSG_INVALID_ARGUMENT");
+
+        let dangling = root.join(format!("anc-dangle-{nanos}-{}", std::process::id()));
+        let _ = std::fs::remove_file(&dangling);
+        symlink(root.join("missing-ancestor-target"), &dangling).unwrap();
+        let canon_err = refuse_ancestors(&dangling).unwrap_err();
+        let _ = std::fs::remove_file(&dangling);
+        assert_eq!(canon_err.body.code, "IMSG_INVALID_ARGUMENT");
+        assert!(
+            canon_err.body.message.contains("canonicalize"),
+            "{}",
+            canon_err.body.message
+        );
+    }
+}
