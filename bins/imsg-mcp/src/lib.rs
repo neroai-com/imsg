@@ -1,4 +1,8 @@
 //! stdio MCP front end for `imsgd`. stdout carries only MCP messages.
+//!
+//! This crate never calls, wraps, or re-exports `imsg` approval-writing
+//! functions. Circuit-breaker approval files are created only by interactive
+//! `imsg approve`.
 
 use imsgd::daemon::rpc_call;
 use imsgd::paths::{resolve_runtime_dir, resolve_state_dir, socket_path};

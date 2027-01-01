@@ -1,4 +1,8 @@
 //! `imsgd`: one long-lived process per state directory.
+//!
+//! This crate never calls, wraps, or re-exports `imsg` approval-writing
+//! functions (`write_operator_approval`, `write_operator_approval_with_terminal`).
+//! Circuit-breaker approval files are created only by interactive `imsg approve`.
 
 pub mod approvals;
 pub mod backend;

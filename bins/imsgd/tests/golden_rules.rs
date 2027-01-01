@@ -80,6 +80,29 @@ fn assert_no_secrets(value: &Value) {
     assert!(found.is_empty(), "secret keys in output: {found:?} value={value}");
 }
 
+fn circuit_breaker_approval_files(state: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    let Ok(entries) = std::fs::read_dir(state) else {
+        return names;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("approval-") && name.ends_with(".json") {
+            names.push(name);
+        }
+    }
+    names.sort();
+    names
+}
+
+fn assert_no_circuit_breaker_approvals(state: &Path) {
+    let found = circuit_breaker_approval_files(state);
+    assert!(
+        found.is_empty(),
+        "daemon must not create imsg approve files: {found:?}"
+    );
+}
+
 #[test]
 fn login_loop_is_refused_through_the_daemon() {
     let state = temp_state();
@@ -164,6 +187,51 @@ fn daemon_cannot_reach_a_force_register_path() {
     let renewed = daemon.call("operator.renew", json!({})).unwrap_err();
     assert_eq!(renewed.body.code, "IMSG_NOT_CONFIGURED");
     assert_eq!(daemon.mock_register_calls(), before);
+}
+
+#[test]
+fn daemon_cannot_create_approval_files() {
+    let state = temp_state();
+    seed_registered(&state);
+    let daemon = start_mock(&state);
+    assert_no_circuit_breaker_approvals(&state);
+
+    let _ = daemon.call("operator.login", json!({}));
+    let _ = daemon.call("operator.register", json!({}));
+    let _ = daemon.call("operator.register", json!({"force": true}));
+    for method in [
+        "operator.approve",
+        "approve",
+        "imsg_approve",
+        "write_operator_approval",
+        "write_operator_approval_with_terminal",
+    ] {
+        let err = daemon.call(method, json!({"action": "relogin"})).unwrap_err();
+        assert!(
+            err.body.message.contains("unknown method")
+                || err.body.message.contains("operator-only")
+                || err.body.message.contains("interactive"),
+            "{method}: {}",
+            err.body.message
+        );
+        let _ = rpc_call(&daemon.socket_path, method, json!({"action": "register-force"}));
+    }
+
+    let draft = daemon
+        .call(
+            "prepare_send",
+            json!({"to": ["alice@example.com"], "text": "hello"}),
+        )
+        .unwrap();
+    let draft_id = draft["draft_id"].as_str().unwrap();
+    daemon
+        .call("request_approval", json!({"draft_id": draft_id}))
+        .unwrap();
+    daemon
+        .call("operator.grant_send", json!({"draft_id": draft_id}))
+        .unwrap();
+
+    assert_no_circuit_breaker_approvals(&state);
 }
 
 #[test]

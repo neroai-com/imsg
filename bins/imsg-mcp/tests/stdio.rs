@@ -34,6 +34,21 @@ fn start_mock(state: &std::path::Path) -> Daemon {
     daemon
 }
 
+fn circuit_breaker_approval_files(state: &std::path::Path) -> Vec<String> {
+    let mut names = Vec::new();
+    let Ok(entries) = std::fs::read_dir(state) else {
+        return names;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("approval-") && name.ends_with(".json") {
+            names.push(name);
+        }
+    }
+    names.sort();
+    names
+}
+
 fn call(socket: &std::path::Path, id: i64, method: &str, params: Value) -> Value {
     let line = json!({"jsonrpc":"2.0","id": id, "method": method, "params": params}).to_string();
     let resp = handle_line(socket, &line).expect("response");
@@ -101,6 +116,54 @@ fn mcp_cannot_reach_a_force_register_path() {
             "{name}: {msg}"
         );
     }
+}
+
+#[test]
+fn mcp_cannot_create_approval_files() {
+    let state = temp_state();
+    let daemon = start_mock(&state);
+    assert!(circuit_breaker_approval_files(&state).is_empty());
+
+    for name in [
+        "imsg_approve",
+        "imsg_operator_approve",
+        "imsg_operator_login_begin",
+        "imsg_request_approval",
+        "write_operator_approval",
+        "write_operator_approval_with_terminal",
+    ] {
+        let resp = call(
+            &daemon.socket_path,
+            11,
+            "tools/call",
+            json!({"name": name, "arguments": {"action": "relogin", "draft_id": "missing"}}),
+        );
+        assert_eq!(resp["result"]["isError"], true, "{name}: {resp}");
+    }
+
+    let draft = call(
+        &daemon.socket_path,
+        12,
+        "tools/call",
+        json!({"name": "imsg_prepare_send", "arguments": {"to": ["alice@example.com"], "text": "hi"}}),
+    );
+    if draft["result"]["isError"] == false {
+        let text = draft["result"]["structuredContent"]["draft_id"]
+            .as_str()
+            .unwrap_or("");
+        let _ = call(
+            &daemon.socket_path,
+            13,
+            "tools/call",
+            json!({"name": "imsg_request_approval", "arguments": {"draft_id": text}}),
+        );
+    }
+
+    let found = circuit_breaker_approval_files(&state);
+    assert!(
+        found.is_empty(),
+        "MCP must not create imsg approve files: {found:?}"
+    );
 }
 
 #[test]
