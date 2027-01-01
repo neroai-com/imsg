@@ -34,8 +34,8 @@ use imsg::messages::{
 use imsg::nac::{NacProvider, PureRustNacProvider};
 use imsg::ngm::NgmIdentity;
 use imsg::store::{
-    consume_operator_approval, write_operator_approval, ApprovalAction, AttemptLedger, LocalStore,
-    StateDirLock, StoredMessage,
+    consume_operator_approval, read_private_nofollow, unix_nofollow_flag, write_operator_approval,
+    ApprovalAction, AttemptLedger, LocalStore, StateDirLock, StoredMessage,
 };
 use imsg::{ckks, kt, msgtext, pcs, pcs_zone, recover, statuskit};
 use rand::RngCore;
@@ -648,6 +648,7 @@ fn cmd_provision(dir: &Path) -> Result<()> {
 }
 
 fn cmd_login(dir: &Path) -> Result<i32> {
+    refuse_retired_override_env()?;
     guard_fresh_login(dir)?;
     let email = match resolve_email(dir) {
         Ok(e) => e,
@@ -694,6 +695,7 @@ fn cmd_login(dir: &Path) -> Result<i32> {
 }
 
 fn cmd_twofa(dir: &Path, code: &str) -> Result<()> {
+    refuse_retired_override_env()?;
     guard_twofa_login(dir)?;
     let email = match resolve_email(dir) {
         Ok(e) => e,
@@ -1134,6 +1136,7 @@ fn cmd_setup(dir: &Path) -> Result<()> {
 }
 
 fn setup_login_flow(dir: &Path, email: &str, password: &str, cfg: &mut CliConfig) -> Result<()> {
+    refuse_retired_override_env()?;
     guard_fresh_login(dir)?;
     let (headers, adi_identifier) = device_identity(dir)?;
     let mut ani = anisette(dir, &adi_identifier)?;
@@ -1473,24 +1476,10 @@ fn reject_baa_token_argv(args: &[String]) -> Result<()> {
 }
 
 fn read_baa_token_file(path: &Path) -> Result<String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let mode = std::fs::metadata(path)
-            .map_err(|e| {
-                IMessageError::Auth(format!("stat --baa-token-file {}: {e}", path.display()))
-            })?
-            .permissions()
-            .mode();
-        if mode & 0o077 != 0 {
-            return Err(IMessageError::Auth(format!(
-                "refusing to read --baa-token-file {}: mode {:04o} is group/other-accessible; chmod 0600",
-                path.display(),
-                mode & 0o777
-            )));
-        }
-    }
-    let raw = std::fs::read_to_string(path).map_err(|e| {
+    let raw = read_private_nofollow(path).map_err(|e| {
+        IMessageError::Auth(format!("read --baa-token-file {}: {e}", path.display()))
+    })?;
+    let raw = String::from_utf8(raw).map_err(|e| {
         IMessageError::Auth(format!("read --baa-token-file {}: {e}", path.display()))
     })?;
     Ok(raw.trim_end_matches(['\r', '\n']).to_string())
@@ -1526,22 +1515,9 @@ fn reject_tlk_hex_argv(args: &[String]) -> Result<()> {
 }
 
 fn read_private_secret_file(path: &Path, flag_name: &str) -> Result<String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let mode = std::fs::metadata(path)
-            .map_err(|e| IMessageError::Auth(format!("stat {flag_name} {}: {e}", path.display())))?
-            .permissions()
-            .mode();
-        if mode & 0o077 != 0 {
-            return Err(IMessageError::Auth(format!(
-                "refusing to read {flag_name} {}: mode {:04o} is group/other-accessible; chmod 0600",
-                path.display(),
-                mode & 0o777
-            )));
-        }
-    }
-    let raw = std::fs::read_to_string(path)
+    let raw = read_private_nofollow(path)
+        .map_err(|e| IMessageError::Auth(format!("read {flag_name} {}: {e}", path.display())))?;
+    let raw = String::from_utf8(raw)
         .map_err(|e| IMessageError::Auth(format!("read {flag_name} {}: {e}", path.display())))?;
     Ok(raw.trim_end_matches(['\r', '\n']).to_string())
 }
@@ -1686,7 +1662,50 @@ fn hardware_serial(dir: &Path) -> String {
         .unwrap_or_else(|| "default".into())
 }
 
+fn refuse_retired_override_env() -> Result<()> {
+    refuse_retired_override_values(
+        std::env::var_os("IMSG_ALLOW_RELOGIN").is_some(),
+        std::env::var_os("IMSG_OVERRIDE_REGISTER_SLOT_CAP").is_some(),
+        std::env::var_os("IMSG_CONFIRM_FORCE_REGISTER").is_some(),
+    )
+}
+
+fn refuse_retired_override_values(relogin: bool, slot_cap: bool, force: bool) -> Result<()> {
+    let mut set = Vec::new();
+    if relogin {
+        set.push("IMSG_ALLOW_RELOGIN");
+    }
+    if slot_cap {
+        set.push("IMSG_OVERRIDE_REGISTER_SLOT_CAP");
+    }
+    if force {
+        set.push("IMSG_CONFIRM_FORCE_REGISTER");
+    }
+    if set.is_empty() {
+        return Ok(());
+    }
+    Err(IMessageError::Auth(format!(
+        "{} is no longer honored; create a single-use approval with `imsg approve` on an interactive terminal",
+        set.join(", ")
+    )))
+}
+
+fn guard_renew_attempt(dir: &Path) -> Result<()> {
+    let ledger = load_guard_ledger(dir)?;
+    let now = now_unix_secs();
+    ledger.check_register_cooldown(now)?;
+    ledger.check_register_slot_cap(&hardware_serial(dir), false)?;
+    Ok(())
+}
+
+fn record_renew_attempt(dir: &Path) -> Result<()> {
+    let mut ledger = load_guard_ledger(dir)?;
+    ledger.record_renew_attempt(&hardware_serial(dir), now_unix_secs());
+    ledger.save(dir)
+}
+
 fn guard_register_attempt(dir: &Path, operator_force: bool) -> Result<()> {
+    refuse_retired_override_env()?;
     let serial = hardware_serial(dir);
     if operator_force {
         consume_operator_approval(dir, ApprovalAction::RegisterForce, &serial).map_err(|_| {
@@ -1936,7 +1955,33 @@ fn cmd_renew_registration(
     baa_cmd: Option<&str>,
     refresh_required: bool,
 ) -> Result<()> {
+    let result =
+        renew_registration_inner(dir, handle, baa_url, baa_token, baa_cmd, refresh_required);
+    if let Err(err) = result {
+        // A failed ledger save fails the renewal. Auto-renew never escalates.
+        record_register_failure(dir)?;
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn renew_registration_inner(
+    dir: &Path,
+    handle: &str,
+    baa_url: Option<&str>,
+    baa_token: Option<&str>,
+    baa_cmd: Option<&str>,
+    refresh_required: bool,
+) -> Result<()> {
+    if !dir.join("ids_cert.der").exists() {
+        record_renew_attempt(dir)?;
+        return Err(IMessageError::Ids(
+            "auto-renew refused: no existing ids_cert.der; renewal cannot perform a fresh registration"
+                .into(),
+        ));
+    }
     if !refresh_required && !cert_in_renewal_window(dir) {
+        record_renew_attempt(dir)?;
         return Err(IMessageError::Ids(
             "auto-renew refused: ids_cert.der is outside the 7-day renewal window and the server did not request a refresh"
                 .into(),
@@ -2022,7 +2067,17 @@ fn perform_ids_register(
             }
         }
     }
-    guard_register_attempt(dir, operator_force)?;
+    if renewal {
+        // Reserve the per-serial slot before any signer call. Renewal never
+        // consumes a force or slot-cap approval and never escalates to --force.
+        if let Err(err) = guard_renew_attempt(dir) {
+            record_renew_attempt(dir)?;
+            return Err(err);
+        }
+        record_renew_attempt(dir)?;
+    } else {
+        guard_register_attempt(dir, operator_force)?;
+    }
 
     let client = load_client(dir)?;
     let dsid = client
@@ -2109,18 +2164,24 @@ fn perform_ids_register(
     }
 
     let ids_client = IdsClient::new();
-    record_register_attempt(dir)?;
+    if !renewal {
+        record_register_attempt(dir)?;
+    }
     let resp = match ids_client.register_with_baa(&req, &push.token, baa_signer.as_deref(), true) {
         Ok(resp) => resp,
         Err(e) => {
-            record_register_failure(dir)?;
+            if !renewal {
+                record_register_failure(dir)?;
+            }
             return Err(e);
         }
     };
     let dict = match resp.as_dictionary() {
         Some(dict) => dict,
         None => {
-            record_register_failure(dir)?;
+            if !renewal {
+                record_register_failure(dir)?;
+            }
             return Err(IMessageError::Ids(
                 "id-register response is not a dict".into(),
             ));
@@ -2131,7 +2192,9 @@ fn perform_ids_register(
         .and_then(|v| v.as_signed_integer())
         .unwrap_or(-1);
     if top_status != 0 {
-        record_register_failure(dir)?;
+        if !renewal {
+            record_register_failure(dir)?;
+        }
         return Err(IMessageError::Ids(format!(
             "id-register top status {top_status}"
         )));
@@ -2147,7 +2210,9 @@ fn perform_ids_register(
         .and_then(|v| v.as_signed_integer())
         .unwrap_or(-1);
     if svc_status != 0 {
-        record_register_failure(dir)?;
+        if !renewal {
+            record_register_failure(dir)?;
+        }
         return Err(IMessageError::Ids(format!(
             "id-register service status {svc_status}"
         )));
@@ -2163,7 +2228,9 @@ fn perform_ids_register(
         .and_then(|v| v.as_signed_integer())
         .unwrap_or(-1);
     if user_status != 0 {
-        record_register_failure(dir)?;
+        if !renewal {
+            record_register_failure(dir)?;
+        }
         return Err(IMessageError::Ids(format!(
             "id-register user status {user_status}"
         )));
@@ -2308,21 +2375,12 @@ fn cmd_handles(dir: &Path) -> Result<()> {
 
 fn open_private_append(path: &str) -> Result<std::fs::File> {
     let p = Path::new(path);
-    if p.exists() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let mode = std::fs::metadata(p)
-                .map_err(|e| IMessageError::Storage(format!("stat {}: {e}", p.display())))?
-                .permissions()
-                .mode();
-            if mode & 0o077 != 0 {
-                return Err(IMessageError::Storage(format!(
-                    "refusing to append to {}: existing file mode {:04o} is group/other-accessible; chmod 0600 first",
-                    p.display(),
-                    mode & 0o777
-                )));
-            }
+    if let Ok(meta) = std::fs::symlink_metadata(p) {
+        if meta.file_type().is_symlink() {
+            return Err(IMessageError::Storage(format!(
+                "refusing to append to symlink {}",
+                p.display()
+            )));
         }
     }
     let mut opts = std::fs::OpenOptions::new();
@@ -2331,8 +2389,26 @@ fn open_private_append(path: &str) -> Result<std::fs::File> {
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         opts.mode(0o600);
+        opts.custom_flags(unix_nofollow_flag());
     }
-    Ok(opts.open(path)?)
+    let file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = file
+            .metadata()
+            .map_err(|e| IMessageError::Storage(format!("stat {}: {e}", p.display())))?
+            .permissions()
+            .mode();
+        if mode & 0o077 != 0 {
+            return Err(IMessageError::Storage(format!(
+                "refusing to append to {}: existing file mode {:04o} is group/other-accessible; chmod 0600 first",
+                p.display(),
+                mode & 0o777
+            )));
+        }
+    }
+    Ok(file)
 }
 
 fn cmd_read(dir: &Path, out_path: &str) -> Result<()> {
@@ -3384,8 +3460,9 @@ fn cmd_listen(dir: &Path, opts: &ListenOptions) -> Result<()> {
     let deadline = opts
         .duration_secs
         .map(|s| std::time::Instant::now() + Duration::from_secs(s));
+    let mut auto_renew_stopped = false;
     loop {
-        if opts.auto_renew {
+        if opts.auto_renew && !auto_renew_stopped {
             let now_s = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
@@ -3412,7 +3489,12 @@ fn cmd_listen(dir: &Path, opts: &ListenOptions) -> Result<()> {
                             bundle.ids_cert = cert;
                         }
                     }
-                    Err(e) => eprintln!("[ids] auto-renew failed: {e}"),
+                    Err(e) => {
+                        eprintln!(
+                            "[ids] renewal_due: auto-renew stopped without escalating to --force: {e}"
+                        );
+                        auto_renew_stopped = true;
+                    }
                 }
             }
         }
@@ -3475,7 +3557,7 @@ fn cmd_listen(dir: &Path, opts: &ListenOptions) -> Result<()> {
                     let _ = store.snapshot_messenger(&bundle.messenger);
                     let _ = store.save();
                 }
-                if need_renew && opts.auto_renew {
+                if need_renew && opts.auto_renew && !auto_renew_stopped {
                     eprintln!("[ids] server requested registration refresh; renewing...");
                     match cmd_renew_registration(
                         dir,
@@ -3493,7 +3575,12 @@ fn cmd_listen(dir: &Path, opts: &ListenOptions) -> Result<()> {
                                 bundle.ids_cert = cert;
                             }
                         }
-                        Err(e) => eprintln!("[ids] auto-renew failed: {e}"),
+                        Err(e) => {
+                            eprintln!(
+                                "[ids] renewal_due: auto-renew stopped without escalating to --force: {e}"
+                            );
+                            auto_renew_stopped = true;
+                        }
                     }
                 }
             }
@@ -5261,20 +5348,12 @@ mod tests {
 
     #[test]
     fn reusable_environment_overrides_are_ignored() {
-        let src = include_str!("imsg.rs");
-        let production = src.split("#[cfg(test)]").next().unwrap();
-        assert!(
-            !production.contains("IMSG_ALLOW_RELOGIN"),
-            "re-login must not be gated by a reusable environment variable"
-        );
-        assert!(
-            !production.contains("IMSG_OVERRIDE_REGISTER_SLOT_CAP"),
-            "slot-cap override must not be gated by a reusable environment variable"
-        );
-        assert!(
-            !production.contains("IMSG_CONFIRM_FORCE_REGISTER"),
-            "register --force must not be gated by a reusable environment variable"
-        );
+        let err = refuse_retired_override_values(true, true, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no longer honored"), "{err}");
+        assert!(err.contains("imsg approve"), "{err}");
+        refuse_retired_override_values(false, false, false).unwrap();
 
         let dir = temp_cli_dir("imsg-approval-relogin");
         write_valid_client_session(&dir);
@@ -5332,7 +5411,7 @@ mod tests {
             .split("fn cmd_renew_registration(")
             .nth(1)
             .expect("cmd_renew_registration must exist")
-            .split("\nfn ")
+            .split("fn cmd_register(")
             .next()
             .unwrap();
         assert!(
@@ -5347,6 +5426,21 @@ mod tests {
             !renew.contains("cmd_register("),
             "auto-renew must never call cmd_register"
         );
+        let dir = temp_cli_dir("imsg-renew-no-cert");
+        AttemptLedger::default().save(&dir).unwrap();
+        let err = cmd_renew_registration(&dir, "mailto:a@example.com", None, None, None, true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("fresh registration") || err.contains("ids_cert"),
+            "{err}"
+        );
+        let ledger = AttemptLedger::load(&dir).unwrap();
+        assert!(
+            !ledger.register.renew_attempts_by_serial.is_empty(),
+            "refused renewal must be recorded"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

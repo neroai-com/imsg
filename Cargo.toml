@@ -74,9 +74,6 @@ zeroize = { version = "1", features = ["derive"] }
 getrandom = { version = "0.2", features = ["js"] }
 getrandom04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
 
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
-
 [build-dependencies]
 prost-build = "0.13"
 

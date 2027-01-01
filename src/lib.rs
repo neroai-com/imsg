@@ -33,8 +33,8 @@ pub mod store;
 pub use client::{AuthOutcome, Client};
 #[cfg(not(feature = "adi-wasm"))]
 pub use store::{
-    consume_operator_approval, write_operator_approval, ApprovalAction, AttemptLedger, LocalStore,
-    StateDirLock,
+    consume_operator_approval, read_private_nofollow, unix_nofollow_flag, write_operator_approval,
+    ApprovalAction, AttemptLedger, LocalStore, StateDirLock,
 };
 #[cfg(not(feature = "adi-wasm"))]
 pub use apns::{Courier, CourierLifecycle};

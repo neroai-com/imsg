@@ -4,7 +4,7 @@ This file instructs automated coding and operations tools on how to install, con
 
 ## 1. Golden Rules
 
-1. **Protect account limits.** Apple limits IDS registrations to roughly 10 per hardware serial and burns Anisette machine IDs on repeated logins from scratch. Never run `imsg register --force` or `imsg login` in a loop. Always run `imsg doctor` first.
+1. **Protect account limits.** Apple limits IDS registrations to roughly 10 per hardware serial and burns Anisette machine IDs on repeated logins from scratch. Never run `imsg register --force` or `imsg login` in a loop. Always run `imsg doctor` first. Re-login, `register --force`, and a slot-cap override each require a single-use `0600` approval from interactive `imsg approve`. `imsgd`, the MCP server, the xrust supervisor, and SaaS workers must never create approval files; only an operator does.
 2. **Never log or commit state files.** The state directory (`$IMSG_STATE_DIR`, else existing `~/.imsg-state`, else `$XDG_DATA_HOME/imsg`, else `~/.local/share/imsg`) holds live tokens, RSA private keys, PQ3 ratchet keys, and certificates (`0600`). Keep it outside every Git repository and outside logs.
 3. **Never pass passwords in command arguments.** Let the user run `imsg setup` interactively with hidden echo. For scripts, use ephemeral `APPLE_ID_EMAIL` and `APPLE_ID_PASSWORD` environment variables.
 4. **Normalize handles automatically.** `imsg` accepts `alice@example.com`, `mailto:alice@example.com`, `+15550102000`, or `tel:+15550102000`. Prefer explicit `mailto:` or `tel:` URIs in scripts for clarity.
@@ -76,7 +76,7 @@ imsg send-file peer@example.com /path/to/report.pdf --caption "Weekly report" --
 imsg listen --interval 10 --download-attachments /path/to/inbox --auto-renew
 ```
 
-- `--auto-renew` renews `ids_cert.der` automatically using the saved BAA signer command or URL from `config.json` when Apple requests refresh or 7 days before expiry.
+- `--auto-renew` renews an existing `ids_cert.der` only inside the 7-day window or after `RegistrationRefreshRequired`. It reserves a per-serial ledger slot before calling the signer, respects the cooldown and slot cap, and never calls `register --force`. If renewal fails, it records the attempt, logs `renewal_due`, and stops without escalating.
 - Output lines are prefixed by event type: `[msg]`, `[file]`, `[file-saved]`, `[react]`, `[edit]`, `[unsend]`, `[typing]`, `[delivered]`, `[read]`, `[confirm]`, `[error]`.
 - All events update `<state_dir>/store.json` atomically. Query stored state with `imsg chats` and `imsg history <chat_id>`.
 

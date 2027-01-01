@@ -1149,6 +1149,11 @@ fn parse_and_validate_baa_http_url(url: &str) -> Result<url::Url> {
             "BAA signer URL {url:?} is missing a host"
         )));
     }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(IMessageError::Ids(format!(
+            "BAA signer URL {url:?} must not include userinfo"
+        )));
+    }
     match parsed.scheme() {
         "https" => Ok(parsed),
         "http" => {
@@ -2913,9 +2918,11 @@ mod tests {
         for url in [
             r"http://evil.example\@127.0.0.1/",
             r"http://evil.example\@localhost/",
-            "http://127.0.0.1@evil/",
+            "http://127.0.0.1@evil.example/",
+            "http://user:pw@127.0.0.1/",
             "http://127.0.0.1.evil.com/",
             "http://localhost./",
+            "http://localhost.evil.com/",
             "http://[::ffff:127.0.0.1]/",
             "http://127.example.com/",
         ] {
@@ -2928,6 +2935,8 @@ mod tests {
         }
         RemoteBaaSigner::http("HTTP://127.0.0.1/", None)
             .expect("uppercase HTTP scheme on loopback must be accepted");
+        RemoteBaaSigner::http("http://LOCALHOST/", None)
+            .expect("uppercase localhost must be accepted");
         RemoteBaaSigner::http("http://127.0.0.2:8787/", None)
             .expect("parsed IPv4 loopback must be accepted");
     }

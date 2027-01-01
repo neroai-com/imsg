@@ -42,6 +42,9 @@
     <key>ThrottleInterval</key>
     <integer>15</integer>
 
+    <key>Umask</key>
+    <integer>63</integer>
+
     <key>StandardOutPath</key>
     <string>/Users/YOUR_USERNAME/Library/Logs/imsg/imsg-listen.out.log</string>
 

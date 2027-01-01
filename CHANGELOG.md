@@ -13,7 +13,7 @@ All notable changes to `imsg` are documented in this file.
 - `deploy/com.ehmo.imsg.plist` writes logs to `~/Library/Logs/imsg/` (`0700`) instead of `/tmp`.
 - `worker/` requires `API_TOKEN` (fail closed when unset), compares Bearer tokens in constant time, and leaves only `/healthz` unauthenticated with a body of `{"ok":true}`. Non-loopback plain-HTTP requests are refused; production worker traffic must be HTTPS.
 - BAA signer URLs are parsed once with the WHATWG `url` crate and the same parsed URL is used for the HTTP request. Backslash authorities and non-loopback lookalikes are rejected. Loopback checks use `IpAddr::is_loopback()` or an exact `localhost` match.
-- Login and registration circuit breakers cover `imsg twofa`, fail closed when `attempt_ledger.json` is missing or corrupt after the state directory is initialized, and replace reusable environment overrides with single-use `0600` approval files created by interactive `imsg approve`. `listen --auto-renew` uses a dedicated non-force renewal path.
+- Login and registration circuit breakers cover `imsg twofa`, fail closed when `attempt_ledger.json` is missing or corrupt after `client.json` or `ids_cert.der` exists, and replace reusable environment overrides with single-use `0600` approval files created by interactive `imsg approve`. Leftover override environment variables are refused. `listen --auto-renew` uses a dedicated non-force renewal path that cannot register a fresh identity. `imsgd`, MCP, xrust, and SaaS workers must never create approval files.
 
 ## [0.2.0] - 2026-12-28
 

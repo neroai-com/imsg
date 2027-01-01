@@ -601,22 +601,9 @@ fn reject_token_argv(args: &[String]) -> Result<()> {
 }
 
 fn read_token_file(path: &Path) -> Result<String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(path)
-            .map_err(|e| IMessageError::Auth(format!("stat --token-file {}: {e}", path.display())))?
-            .permissions()
-            .mode();
-        if mode & 0o077 != 0 {
-            return Err(IMessageError::Auth(format!(
-                "refusing to read --token-file {}: mode {:04o} is group/other-accessible; chmod 0600",
-                path.display(),
-                mode & 0o777
-            )));
-        }
-    }
-    let raw = std::fs::read_to_string(path)
+    let raw = imsg::store::read_private_nofollow(path)
+        .map_err(|e| IMessageError::Auth(format!("read --token-file {}: {e}", path.display())))?;
+    let raw = String::from_utf8(raw)
         .map_err(|e| IMessageError::Auth(format!("read --token-file {}: {e}", path.display())))?;
     Ok(raw.trim_end_matches(['\r', '\n']).to_string())
 }
