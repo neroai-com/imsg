@@ -1303,7 +1303,7 @@ mod tests {
 
     #[test]
     fn store_persists_events_deduplicates_and_sets_0700_0600() {
-        let dir = crate::test_scratch_dir("imsg-localstore-test");
+        let dir = crate::test_support::test_scratch_dir("imsg-localstore-test");
         let mut store = LocalStore::open(&dir).unwrap();
 
         let msg = IMMessage::new_text(
@@ -1435,7 +1435,7 @@ mod tests {
     }
 
     fn temp_state_dir(prefix: &str) -> PathBuf {
-        crate::test_scratch_dir(prefix)
+        crate::test_support::test_scratch_dir(prefix)
     }
 
     #[test]

@@ -71,6 +71,7 @@ impl Daemon {
     /// Bind the daemon. Fails if another owner holds [`StateDirLock`].
     pub fn start(config: DaemonConfig) -> Result<Self> {
         refuse_git_work_tree(&config.state_dir)?;
+        crate::paths::refuse_state_dir_for_runtime(&config.state_dir)?;
         if config.state_dir.exists() {
             refuse_grant_dir(&config.state_dir)?;
         }
@@ -85,7 +86,9 @@ impl Daemon {
         }
         verify_secret_modes(&config.state_dir)?;
         validate_baa_url_if_configured(&config.state_dir)?;
+        crate::paths::refuse_unsafe_runtime_dir(&config.runtime_dir)?;
         ensure_dir_0700(&config.runtime_dir)?;
+        crate::paths::refuse_unsafe_runtime_dir(&config.runtime_dir)?;
         crate::paths::refuse_ancestors(&config.runtime_dir)?;
         let sock = socket_path(&config.runtime_dir);
         if sock.exists() {
@@ -1609,30 +1612,8 @@ mod tests {
         }
     }
 
-    fn ensure_shared_test_root(root: &Path) {
-        if let Some(parent) = root.parent() {
-            std::fs::create_dir_all(parent).unwrap();
-        }
-        match std::fs::create_dir(root) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(err) => panic!("create shared test root {}: {err}", root.display()),
-        }
-    }
-
     fn temp_state() -> TempState {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".into()))
-            .join(".cache")
-            .join("imsgd-tests");
-        ensure_shared_test_root(&root);
-        let dir = root.join(format!("imsgd-grant-{}-{}", std::process::id(), nanos));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        TempState(dir)
+        TempState(crate::test_support::test_scratch_dir("imsgd-grant"))
     }
 
     fn write_grant(state: &Path, draft_id: &str, expires_at: u64, mode: u32) {
@@ -1987,23 +1968,23 @@ mod tests {
 
     #[test]
     fn grant_dir_under_tmp_is_refused() {
-        let dir = PathBuf::from(format!("/tmp/imsgd-tmp-grant-{}", std::process::id()));
+        let dir =
+            PathBuf::from("/tmp").join(crate::test_support::unique_scratch_name("imsgd-tmp-grant"));
         assert_tmp_grant_dir_refused(&dir);
         #[cfg(target_os = "macos")]
         {
-            let private = PathBuf::from(format!(
-                "/private/tmp/imsgd-tmp-grant-{}",
-                std::process::id()
-            ));
+            let private = PathBuf::from("/private/tmp")
+                .join(crate::test_support::unique_scratch_name("imsgd-tmp-grant"));
             assert_tmp_grant_dir_refused(&private);
         }
     }
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn macos_temp_dir_grant_dir_0700_is_accepted() {
-        let dir =
-            std::env::temp_dir().join(format!("imsgd-macos-temp-grant-{}", std::process::id()));
+    fn macos_temp_dir_grant_dir_0700_is_refused() {
+        let dir = std::env::temp_dir().join(crate::test_support::unique_scratch_name(
+            "imsgd-macos-temp-grant",
+        ));
         struct RemoveOnDrop(PathBuf);
         impl Drop for RemoveOnDrop {
             fn drop(&mut self) {
@@ -2014,15 +1995,25 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(dir.starts_with(std::env::temp_dir()), "{}", dir.display());
-        refuse_grant_dir(&dir).unwrap();
+        let err = refuse_grant_dir(&dir).unwrap_err();
+        assert_eq!(err.body.code, "IMSG_INVALID_ARGUMENT");
+        assert!(!err.body.retryable);
+        assert_eq!(
+            err.body.message,
+            "state directory must not be in the OS-purged temp area ($TMPDIR, /var/folders)"
+        );
+        let state_err = crate::paths::refuse_state_dir_for_runtime(&dir).unwrap_err();
+        assert_eq!(
+            state_err.body.message,
+            "state directory must not be in the OS-purged temp area ($TMPDIR, /var/folders)"
+        );
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_temp_dir_grant_dir_0755_is_refused_by_mode() {
-        let dir = std::env::temp_dir().join(format!(
-            "imsgd-macos-temp-grant-mode-{}",
-            std::process::id()
+        let dir = std::env::temp_dir().join(crate::test_support::unique_scratch_name(
+            "imsgd-macos-temp-grant-mode",
         ));
         struct RemoveOnDrop(PathBuf);
         impl Drop for RemoveOnDrop {
@@ -2052,15 +2043,9 @@ mod tests {
 
     #[test]
     fn state_dir_world_writable_parent_is_refused() {
-        let root = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".into()))
-            .join(".cache")
-            .join("imsgd-tests");
-        ensure_shared_test_root(&root);
-        let parent = root.join(format!(
-            "imsgd-ww-parent-{}-{}",
-            std::process::id(),
-            unix_now_secs()
-        ));
+        let root = crate::test_support::shared_test_root();
+        crate::test_support::ensure_shared_test_root(&root);
+        let parent = root.join(crate::test_support::unique_scratch_name("imsgd-ww-parent"));
         struct RemoveOnDrop(PathBuf);
         impl Drop for RemoveOnDrop {
             fn drop(&mut self) {

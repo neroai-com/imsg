@@ -555,7 +555,7 @@ mod tests {
 
     #[test]
     fn direct_anisette_save_load_and_otp_generation() {
-        let dir = crate::test_scratch_dir("imsg-ani-test");
+        let dir = crate::test_support::test_scratch_dir("imsg-ani-test");
         let path = dir.join("direct-state.json");
 
         let prov = DirectProvisioned {

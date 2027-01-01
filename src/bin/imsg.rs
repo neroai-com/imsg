@@ -5173,6 +5173,10 @@ fn flag_value(args: &[String], name: &str) -> Option<String> {
 }
 
 #[cfg(test)]
+#[path = "../test_support.rs"]
+mod test_support;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -5296,27 +5300,7 @@ mod tests {
     }
 
     fn test_scratch_dir(prefix: &str) -> PathBuf {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
-        let root = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".into()))
-            .join(".cache")
-            .join("imsgd-tests");
-        if let Some(parent) = root.parent() {
-            std::fs::create_dir_all(parent).unwrap();
-        }
-        match std::fs::create_dir(&root) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(err) => panic!("create shared test root {}: {err}", root.display()),
-        }
-        let dir = root.join(format!("{prefix}-{}-{nanos}-{seq}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
-        dir
+        crate::test_support::test_scratch_dir(prefix)
     }
 
     fn temp_cli_dir(prefix: &str) -> PathBuf {

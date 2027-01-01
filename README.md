@@ -76,7 +76,7 @@ imsg send-file friend@example.com photo.png --caption "Attachment test" --wait 5
 imsg listen --download-attachments ./downloads --auto-renew
 ```
 
-State files (`0600`) live in `$IMSG_STATE_DIR` when set, otherwise an existing `~/.imsg-state`, otherwise `$XDG_DATA_HOME/imsg` (default `~/.local/share/imsg`). Do not use `$TMPDIR` as the state directory or the grant directory. macOS periodically purges `$TMPDIR`.
+State files (`0600`) live in `$IMSG_STATE_DIR` when set, otherwise an existing `~/.imsg-state`, otherwise `$XDG_DATA_HOME/imsg` (default `~/.local/share/imsg`). The grant directory must be mode `0700`, owned by the daemon user, and never under `/tmp` or a world-writable parent. State, grant, and runtime directories must not sit in the OS-purged temp area (`$TMPDIR`, `/var/folders`).
 
 ### Example Session
 

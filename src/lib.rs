@@ -165,32 +165,5 @@ pub use mme::{MmeClient, CloudKitSession};
 #[cfg(not(feature = "adi-wasm"))]
 pub use cloudkit::CloudKitClient;
 
-/// Per-test scratch directory under `~/.cache/imsgd-tests`.
-///
-/// The shared root is created race-safely and is never removed or chmodded
-/// here. Callers remove only the directory this returns.
 #[cfg(test)]
-pub(crate) fn test_scratch_dir(prefix: &str) -> std::path::PathBuf {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
-    let root =
-        std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".into()))
-            .join(".cache")
-            .join("imsgd-tests");
-    if let Some(parent) = root.parent() {
-        std::fs::create_dir_all(parent).unwrap();
-    }
-    match std::fs::create_dir(&root) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(err) => panic!("create shared test root {}: {err}", root.display()),
-    }
-    let dir = root.join(format!("{prefix}-{}-{nanos}-{seq}", std::process::id()));
-    std::fs::create_dir(&dir).unwrap();
-    dir
-}
+mod test_support;

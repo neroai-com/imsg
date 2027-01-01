@@ -781,6 +781,10 @@ fn main() {
 }
 
 #[cfg(test)]
+#[path = "../../../src/test_support.rs"]
+mod test_support;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use imsg::adi_provision::DirectProvisioned;
@@ -980,33 +984,7 @@ mod tests {
     #[test]
     fn token_file_reads_0600_and_refuses_0644() {
         use std::os::unix::fs::PermissionsExt as _;
-        let dir = {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let seq = NEXT.fetch_add(1, Ordering::Relaxed);
-            let root =
-                PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".into()))
-                    .join(".cache")
-                    .join("imsgd-tests");
-            if let Some(parent) = root.parent() {
-                std::fs::create_dir_all(parent).unwrap();
-            }
-            match std::fs::create_dir(&root) {
-                Ok(()) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(err) => panic!("create shared test root {}: {err}", root.display()),
-            }
-            let dir = root.join(format!(
-                "clearadi-token-{}-{nanos}-{seq}",
-                std::process::id()
-            ));
-            std::fs::create_dir(&dir).unwrap();
-            dir
-        };
+        let dir = crate::test_support::test_scratch_dir("clearadi-token");
         let ok = dir.join("ok");
         std::fs::write(&ok, b"secret-token\r\n").unwrap();
         std::fs::set_permissions(&ok, std::fs::Permissions::from_mode(0o600)).unwrap();
