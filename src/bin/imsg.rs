@@ -5580,7 +5580,7 @@ mod tests {
             "{err}"
         );
 
-        write_operator_approval(&dir, ApprovalAction::Relogin, "default").unwrap();
+        write_approval_fixture(&dir, ApprovalAction::Relogin, "default");
         guard_fresh_login(&dir).expect("single-use relogin approval must be accepted once");
         let err = guard_fresh_login(&dir).unwrap_err().to_string();
         assert!(
@@ -5595,7 +5595,7 @@ mod tests {
         let dir = temp_cli_dir("imsg-reg-force-approval");
         let err = guard_register_attempt(&dir, true).unwrap_err().to_string();
         assert!(err.contains("approval") || err.contains("force"), "{err}");
-        write_operator_approval(&dir, ApprovalAction::RegisterForce, "default").unwrap();
+        write_approval_fixture(&dir, ApprovalAction::RegisterForce, "default");
         guard_register_attempt(&dir, true).expect("single-use force approval must be accepted");
         let err = guard_register_attempt(&dir, true).unwrap_err().to_string();
         assert!(
@@ -5911,6 +5911,11 @@ mod tests {
         assert!(step.alert.as_deref().unwrap_or("").contains("renewal_due"));
         let ledger = AttemptLedger::load(&dir).unwrap();
         assert_eq!(ledger.register.consecutive_failures, 1);
+        assert_eq!(
+            ledger.register.attempts_by_serial["default"].len(),
+            1,
+            "signer-contacted renewal failure must keep the reserved slot spent"
+        );
         let store = LocalStore::open(&dir).unwrap();
         let mut stopped = true;
         let blocked = run_listen_auto_renew(
@@ -5954,6 +5959,50 @@ mod tests {
         );
         assert_eq!(ledger.register.consecutive_failures, 1);
         let _ = std::fs::remove_dir_all(&dir);
+
+        // f. cooldown refusal happens before the signer and does not consume a slot.
+        let dir = prepare_renew_dir("imsg-renew-cooldown", Some(&inside), true);
+        let mut ledger = AttemptLedger::load(&dir).unwrap();
+        ledger.record_register_failure(now);
+        ledger.save(&dir).unwrap();
+        let mut stub = StubRegistrar {
+            mode: StubRenewal::Succeed,
+            renew_calls: 0,
+            force_calls: 0,
+            refresh_followups: 0,
+        };
+        let (step, stopped) = drive_auto_renew(&dir, &mut stub, false);
+        assert!(!step.renewed && stopped);
+        assert_eq!(stub.renew_calls, 0);
+        let ledger = AttemptLedger::load(&dir).unwrap();
+        assert_eq!(
+            ledger
+                .register
+                .attempts_by_serial
+                .get("default")
+                .map(Vec::len)
+                .unwrap_or(0),
+            0,
+            "cooldown refusal must not consume a slot"
+        );
+        assert!(!ledger.register.renew_attempts_by_serial["default"].is_empty());
+        assert_eq!(stub.force_calls, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_approval_fixture(dir: &Path, action: ApprovalAction, serial: &str) {
+        let record = serde_json::json!({
+            "action": action.as_str(),
+            "serial": serial,
+            "expires_at_s": now_unix_secs().saturating_add(600),
+        });
+        let path = dir.join(format!("approval-{}.json", action.as_str()));
+        std::fs::write(&path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
     }
 
     #[test]
@@ -5967,6 +6016,28 @@ mod tests {
             !dir.join("approval-relogin.json").exists(),
             "non-terminal setup must not mint an approval file"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn approval_file_write_requires_a_terminal() {
+        use std::io::IsTerminal;
+        let dir = temp_cli_dir("imsg-approval-write-tty");
+        if !std::io::stdin().is_terminal() {
+            let err = write_operator_approval(&dir, ApprovalAction::RegisterForce, "default")
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("imsg approve"), "{err}");
+            assert!(
+                !dir.join("approval-register-force.json").exists(),
+                "non-terminal stdin must not mint an approval file"
+            );
+        }
+        if !std::io::stdin().is_terminal() {
+            let err = cmd_approve(&dir, "relogin").unwrap_err().to_string();
+            assert!(err.contains("imsg approve"), "{err}");
+            assert!(!dir.join("approval-relogin.json").exists());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

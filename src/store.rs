@@ -1030,7 +1030,21 @@ struct ApprovalRecord {
 }
 
 /// Write a `0600` single-use approval file into `dir`.
+///
+/// Refuses unless stdin is a terminal, so piped or scripted input cannot mint
+/// an approval. Operators create approvals with interactive `imsg approve`.
 pub fn write_operator_approval(dir: &Path, action: ApprovalAction, serial: &str) -> Result<()> {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() {
+        return Err(IMessageError::Auth(
+            "approval files require an interactive terminal; piped or scripted input cannot mint them. Run `imsg approve` on a terminal"
+                .into(),
+        ));
+    }
+    write_operator_approval_file(dir, action, serial)
+}
+
+fn write_operator_approval_file(dir: &Path, action: ApprovalAction, serial: &str) -> Result<()> {
     ensure_dir_0700(dir)?;
     let now = unix_now_secs();
     let record = ApprovalRecord {
@@ -1486,7 +1500,7 @@ mod tests {
     fn operator_approval_is_single_use_and_expires() {
         let dir = temp_state_dir("imsg-approval-test");
         let _ = std::fs::remove_dir_all(&dir);
-        write_operator_approval(&dir, ApprovalAction::Relogin, "default").unwrap();
+        write_operator_approval_file(&dir, ApprovalAction::Relogin, "default").unwrap();
         consume_operator_approval(&dir, ApprovalAction::Relogin, "default").unwrap();
         assert!(consume_operator_approval(&dir, ApprovalAction::Relogin, "default").is_err());
         assert!(
@@ -1494,7 +1508,7 @@ mod tests {
             "consumed approval file must be gone"
         );
 
-        write_operator_approval(&dir, ApprovalAction::RegisterForce, "default").unwrap();
+        write_operator_approval_file(&dir, ApprovalAction::RegisterForce, "default").unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1509,7 +1523,7 @@ mod tests {
             "group/other-readable approval files must be refused"
         );
 
-        write_operator_approval(&dir, ApprovalAction::Relogin, "default").unwrap();
+        write_operator_approval_file(&dir, ApprovalAction::Relogin, "default").unwrap();
         let path = dir.join("approval-relogin.json");
         let mut record: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -1525,7 +1539,7 @@ mod tests {
             .to_string();
         assert!(err.contains("expired"), "{err}");
 
-        write_operator_approval(&dir, ApprovalAction::Relogin, "default").unwrap();
+        write_operator_approval_file(&dir, ApprovalAction::Relogin, "default").unwrap();
         let path = dir.join("approval-relogin.json");
         let mut record: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -1614,7 +1628,7 @@ mod tests {
         assert!(err.contains("symlink"), "{err}");
         let _ = std::fs::remove_file(dir.join(".imsg.lock"));
 
-        write_operator_approval(&dir, ApprovalAction::Relogin, "OTHER").unwrap();
+        write_operator_approval_file(&dir, ApprovalAction::Relogin, "OTHER").unwrap();
         let err = consume_operator_approval(&dir, ApprovalAction::Relogin, "default")
             .unwrap_err()
             .to_string();
@@ -1639,5 +1653,39 @@ mod tests {
             vec![42]
         );
         assert_eq!(ledger.register.attempts_by_serial["default"], vec![42]);
+    }
+
+    #[test]
+    fn approval_write_requires_a_terminal() {
+        use std::io::IsTerminal;
+        let dir = temp_state_dir("imsg-approval-tty");
+        let _ = std::fs::remove_dir_all(&dir);
+        if std::io::stdin().is_terminal() {
+            // This assertion is about non-terminal stdin. A terminal test runner
+            // is outside the piped-input case.
+            return;
+        }
+        let err = write_operator_approval(&dir, ApprovalAction::Relogin, "default")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("imsg approve"), "{err}");
+        assert!(
+            !dir.join("approval-relogin.json").exists(),
+            "non-terminal stdin must not mint an approval file"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn renew_refusal_does_not_consume_a_slot() {
+        let mut ledger = AttemptLedger::default();
+        ledger.record_renew_refusal("default", 7);
+        assert_eq!(ledger.register.renew_attempts_by_serial["default"], vec![7]);
+        assert!(ledger
+            .register
+            .attempts_by_serial
+            .get("default")
+            .map(Vec::is_empty)
+            .unwrap_or(true));
     }
 }

@@ -32,11 +32,8 @@ See [`bins/clearadi-server/Dockerfile`](../bins/clearadi-server/Dockerfile) and 
 ## macOS launchd logs
 
 ```bash
-mkdir -p ~/Library/LaunchAgents ~/Library/Logs/imsg
+mkdir -p ~/Library/Logs/imsg
 chmod 0700 ~/Library/Logs/imsg
-# launchd does not expand ~. The checked-in plist still contains the
-# /Users/YOUR_USERNAME placeholder and must not be loaded until that path
-# is replaced with this account's home directory:
-sed "s|/Users/YOUR_USERNAME|$HOME|g" deploy/com.ehmo.imsg.plist \
-  > ~/Library/LaunchAgents/com.ehmo.imsg.plist
+# Edit deploy/com.ehmo.imsg.plist: replace YOUR_USERNAME so StandardOutPath /
+# StandardErrorPath point at /Users/<you>/Library/Logs/imsg/*.log
 ```
