@@ -86,6 +86,7 @@ impl Daemon {
         verify_secret_modes(&config.state_dir)?;
         validate_baa_url_if_configured(&config.state_dir)?;
         ensure_dir_0700(&config.runtime_dir)?;
+        crate::paths::refuse_ancestors(&config.runtime_dir)?;
         let sock = socket_path(&config.runtime_dir);
         if sock.exists() {
             let _ = std::fs::remove_file(&sock);
@@ -231,7 +232,9 @@ impl Daemon {
     }
 
     /// Mark the mock courier unavailable so send paths fail closed.
-    pub fn set_courier_available(&self, available: bool) {
+    /// Test-only: integration tests cannot call this; unit tests can.
+    #[cfg(test)]
+    pub(crate) fn set_courier_available(&self, available: bool) {
         if let Ok(inner) = self.inner.lock() {
             inner.backend.set_courier_available(available);
         }
@@ -921,7 +924,28 @@ fn purge_stale_grant_files(state_dir: &Path) -> Result<usize> {
         })?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with(".imsgd-send-grant.consumed.") {
+        let meta = std::fs::symlink_metadata(entry.path()).map_err(|e| {
+            DaemonError::new(
+                "IMSG_INVALID_ARGUMENT",
+                format!("stat grant directory entry: {e}"),
+                false,
+            )
+        })?;
+        if meta.file_type().is_symlink() {
+            // Unlink the link itself. Never follow it.
+            std::fs::remove_file(entry.path()).map_err(|e| {
+                DaemonError::new(
+                    "IMSG_INVALID_ARGUMENT",
+                    format!("purge grant directory symlink: {e}"),
+                    false,
+                )
+            })?;
+            purged += 1;
+            continue;
+        }
+        if name.starts_with(".imsgd-send-grant.consumed.")
+            || name.starts_with(".imsgd-send-grant.corrupt-")
+        {
             std::fs::remove_file(entry.path()).map_err(|e| {
                 DaemonError::new(
                     "IMSG_INVALID_ARGUMENT",
@@ -1622,10 +1646,43 @@ mod tests {
     #[test]
     fn send_grant_consume_is_single_use() {
         let state = temp_state();
+        let daemon = start_grant_daemon(&state);
         write_grant(&state, "draft-1", unix_now_secs().saturating_add(60), 0o600);
         consume_ok(&state).unwrap();
         let err = consume_ok(&state).unwrap_err();
         assert_eq!(err.body.code, "IMSG_APPROVAL_REQUIRED");
+        assert!(
+            !state.join("imsgd-send-grant.json").exists(),
+            "replay must not leave a consumable grant"
+        );
+        assert!(
+            daemon.mock_sends().is_empty(),
+            "replay must not reach the courier"
+        );
+        drop(daemon);
+    }
+
+    #[test]
+    fn grant_dir_symlink_is_unlinked_without_blocking_startup() {
+        let state = temp_state();
+        seed_ledger(&state);
+        let target = state.join("outside-target.txt");
+        std::fs::write(&target, b"keep-me").unwrap();
+        let link = state.join("sneaky-link");
+        symlink(&target, &link).unwrap();
+        let daemon = Daemon::start(DaemonConfig {
+            state_dir: state.clone(),
+            runtime_dir: state.join("run"),
+            mock: true,
+        })
+        .expect("symlink in the grant dir must not block startup");
+        assert!(
+            std::fs::symlink_metadata(&link).is_err(),
+            "symlink must be unlinked, not followed"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep-me");
+        assert!(daemon.mock_sends().is_empty());
+        drop(daemon);
     }
 
     #[test]
@@ -1767,12 +1824,29 @@ mod tests {
         write_grant(&state, "draft-1", unix_now_secs().saturating_add(60), 0o600);
         let path = state.join("imsgd-send-grant.json");
         let file_uid = std::fs::metadata(&path).unwrap().uid();
-        let err = read_grant_nofollow_uid(&path, file_uid.wrapping_add(1)).unwrap_err();
+        let other = real_other_uid(file_uid);
+        let err = read_grant_nofollow_uid(&path, other).unwrap_err();
         assert_eq!(err.body.code, "IMSG_APPROVAL_INVALID");
         assert!(err.body.message.contains("not owned"));
         assert_grant_unconsumed_and_unsent(&state, &daemon);
-        let helper = refuse_grant_owner(file_uid, file_uid.wrapping_add(1)).unwrap_err();
+        let helper = refuse_grant_owner(file_uid, other).unwrap_err();
         assert_eq!(helper.body.code, "IMSG_APPROVAL_INVALID");
+    }
+
+    /// Prefer a real UID that is not the grant owner: the owner of `/`
+    /// (root) or `nobody` (65534). `uid + 1` is only the fallback when the
+    /// process already runs as both of those identities.
+    fn real_other_uid(file_uid: u32) -> u32 {
+        if let Ok(meta) = std::fs::metadata("/") {
+            if meta.uid() != file_uid {
+                return meta.uid();
+            }
+        }
+        const NOBODY: u32 = 65534;
+        if NOBODY != file_uid {
+            return NOBODY;
+        }
+        file_uid.wrapping_add(1)
     }
 
     #[test]
@@ -1904,6 +1978,208 @@ mod tests {
                 .starts_with(".imsgd-send-grant.corrupt-")
         });
         assert!(renamed, "corrupt grant must be renamed aside");
+        drop(daemon);
+    }
+
+    #[test]
+    fn corrupt_grant_aside_is_purged_on_next_startup() {
+        let state = temp_state();
+        seed_ledger(&state);
+        let path = state.join("imsgd-send-grant.json");
+        std::fs::write(&path, b"not-json").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let first = Daemon::start(DaemonConfig {
+            state_dir: state.clone(),
+            runtime_dir: state.join("run"),
+            mock: true,
+        })
+        .expect("first start moves the corrupt grant aside");
+        drop(first);
+        let aside = std::fs::read_dir(&state).unwrap().flatten().any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".imsgd-send-grant.corrupt-")
+        });
+        assert!(aside, "first startup must leave the aside file");
+        let second = Daemon::start(DaemonConfig {
+            state_dir: state.clone(),
+            runtime_dir: state.join("run"),
+            mock: true,
+        })
+        .expect("second start");
+        let still_aside = std::fs::read_dir(&state).unwrap().flatten().any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".imsgd-send-grant.corrupt-")
+        });
+        assert!(
+            !still_aside,
+            "next startup must purge .corrupt-* after the lock"
+        );
+        drop(second);
+    }
+
+    #[test]
+    fn send_paths_check_courier_before_consuming_approval() {
+        use std::os::unix::fs::PermissionsExt;
+        let state = temp_state();
+        seed_ledger(&state);
+        let client = br#"{"login":{"dsid":"1","adsid":"a","idms_token":"x","pet_token":"x","session_key":"YQ==","cookie":"c","service_tokens":{},"needs_2fa":false,"identity_token":"i"}}"#;
+        std::fs::write(state.join("client.json"), client).unwrap();
+        std::fs::set_permissions(
+            state.join("client.json"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        std::fs::write(state.join("ids_cert.der"), b"mock-cert").unwrap();
+        std::fs::set_permissions(
+            state.join("ids_cert.der"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        let outbox = state.join("outbox");
+        std::fs::create_dir_all(&outbox).unwrap();
+        std::fs::set_permissions(&outbox, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(outbox.join("note.txt"), b"courier-bytes").unwrap();
+        let daemon = Daemon::start(DaemonConfig {
+            state_dir: state.clone(),
+            runtime_dir: state.join("run"),
+            mock: true,
+        })
+        .unwrap();
+        daemon.serve_background();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        let draft = rpc_call(
+            &daemon.socket_path,
+            "prepare_send",
+            json!({"to": ["alice@example.com"], "text": "offline-send"}),
+        )
+        .unwrap();
+        let draft_id = draft["draft_id"].as_str().unwrap().to_string();
+        rpc_call(
+            &daemon.socket_path,
+            "request_approval",
+            json!({"draft_id": draft_id}),
+        )
+        .unwrap();
+        write_grant_bound(
+            &state,
+            &draft_id,
+            "send_message",
+            &crate::backend::hardware_serial(&state),
+            draft["draft_hash"].as_str().unwrap(),
+            unix_now_secs().saturating_add(60),
+            0o600,
+        );
+        let granted = rpc_call(
+            &daemon.socket_path,
+            "operator.grant_send",
+            json!({"draft_id": draft_id}),
+        )
+        .unwrap();
+        let approval_id = granted["approval_id"].as_str().unwrap().to_string();
+        daemon.set_courier_available(false);
+        let send_params = json!({
+            "to": ["alice@example.com"],
+            "text": "offline-send",
+            "approval_id": approval_id
+        });
+        let err = rpc_call(&daemon.socket_path, "send_message", send_params.clone()).unwrap_err();
+        assert_eq!(err.body.code, "IMSG_COURIER_OFFLINE");
+        let again = rpc_call(&daemon.socket_path, "send_message", send_params.clone()).unwrap_err();
+        assert_eq!(again.body.code, "IMSG_COURIER_OFFLINE");
+        assert!(daemon.mock_sends().is_empty());
+        daemon.set_courier_available(true);
+        let sent = rpc_call(&daemon.socket_path, "send_message", send_params).unwrap();
+        assert_eq!(sent["submitted"], true);
+
+        let attach = rpc_call(
+            &daemon.socket_path,
+            "prepare_send",
+            json!({
+                "action": "send_attachment",
+                "to": ["alice@example.com"],
+                "file_ref": "note.txt",
+                "caption": "offline-attach"
+            }),
+        )
+        .unwrap();
+        let attach_id = attach["draft_id"].as_str().unwrap().to_string();
+        rpc_call(
+            &daemon.socket_path,
+            "request_approval",
+            json!({"draft_id": attach_id}),
+        )
+        .unwrap();
+        write_grant_bound(
+            &state,
+            &attach_id,
+            "send_attachment",
+            &crate::backend::hardware_serial(&state),
+            attach["draft_hash"].as_str().unwrap(),
+            unix_now_secs().saturating_add(60),
+            0o600,
+        );
+        let attach_granted = rpc_call(
+            &daemon.socket_path,
+            "operator.grant_send",
+            json!({"draft_id": attach_id}),
+        )
+        .unwrap();
+        daemon.set_courier_available(false);
+        let attach_params = json!({
+            "to": ["alice@example.com"],
+            "file_ref": "note.txt",
+            "caption": "offline-attach",
+            "approval_id": attach_granted["approval_id"]
+        });
+        let err = rpc_call(
+            &daemon.socket_path,
+            "send_attachment",
+            attach_params.clone(),
+        )
+        .unwrap_err();
+        assert_eq!(err.body.code, "IMSG_COURIER_OFFLINE");
+        let again = rpc_call(&daemon.socket_path, "send_attachment", attach_params).unwrap_err();
+        assert_eq!(again.body.code, "IMSG_COURIER_OFFLINE");
+
+        let loop_draft = rpc_call(
+            &daemon.socket_path,
+            "prepare_send",
+            json!({"action": "loopback"}),
+        )
+        .unwrap();
+        let loop_id = loop_draft["draft_id"].as_str().unwrap().to_string();
+        rpc_call(
+            &daemon.socket_path,
+            "request_approval",
+            json!({"draft_id": loop_id}),
+        )
+        .unwrap();
+        write_grant_bound(
+            &state,
+            &loop_id,
+            "loopback",
+            &crate::backend::hardware_serial(&state),
+            loop_draft["draft_hash"].as_str().unwrap(),
+            unix_now_secs().saturating_add(60),
+            0o600,
+        );
+        let loop_granted = rpc_call(
+            &daemon.socket_path,
+            "operator.grant_send",
+            json!({"draft_id": loop_id}),
+        )
+        .unwrap();
+        let loop_params = json!({
+            "mode": "loopback",
+            "approval_id": loop_granted["approval_id"]
+        });
+        let err = rpc_call(&daemon.socket_path, "verify", loop_params.clone()).unwrap_err();
+        assert_eq!(err.body.code, "IMSG_COURIER_OFFLINE");
+        let again = rpc_call(&daemon.socket_path, "verify", loop_params).unwrap_err();
+        assert_eq!(again.body.code, "IMSG_COURIER_OFFLINE");
         drop(daemon);
     }
 }

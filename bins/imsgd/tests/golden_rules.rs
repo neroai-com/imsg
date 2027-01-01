@@ -336,6 +336,7 @@ const FORBIDDEN_SOURCE_IDS: &[&str] = &[
     "cmd_register",
     "write_send_grant_file_unchecked",
     "pub fn call",
+    "set_courier_available",
 ];
 
 fn collect_rs_sources(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -360,7 +361,16 @@ fn assert_crate_src_has_no_forbidden_ids(crate_src: &Path) {
     );
     for path in files {
         let text = std::fs::read_to_string(&path).unwrap();
+        let non_test = strip_cfg_test_items(&text);
         for id in FORBIDDEN_SOURCE_IDS {
+            if *id == "set_courier_available" {
+                assert!(
+                    !non_test.contains(id),
+                    "{} references forbidden identifier {id} outside cfg(test)",
+                    path.display()
+                );
+                continue;
+            }
             if *id == "write_send_grant_file_unchecked"
                 && path.file_name().and_then(|n| n.to_str()) == Some("daemon.rs")
             {
@@ -389,6 +399,60 @@ fn daemon_and_mcp_sources_do_not_reference_approval_writers_or_force_register() 
     assert_crate_src_has_no_forbidden_ids(&mcp_root.join("src"));
     assert_build_rs_has_no_forbidden_ids(&imsgd_root);
     assert_build_rs_has_no_forbidden_ids(&mcp_root);
+}
+
+/// Drop `#[cfg(test)]` items so the ban list applies to non-test code only.
+fn strip_cfg_test_items(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(idx) = rest.find("#[cfg(test)]") {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx + "#[cfg(test)]".len()..];
+        rest = skip_cfg_test_item(after);
+    }
+    out.push_str(rest);
+    out
+}
+
+fn skip_cfg_test_item(after_attr: &str) -> &str {
+    let bytes = after_attr.as_bytes();
+    let mut i = 0;
+    let mut depth = 0i32;
+    let mut seen_brace = false;
+    let mut in_str = false;
+    let mut escape = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        if b == b'{' {
+            depth += 1;
+            seen_brace = true;
+        } else if b == b'}' {
+            depth -= 1;
+            if seen_brace && depth == 0 {
+                return &after_attr[i + 1..];
+            }
+        } else if b == b';' && !seen_brace && depth == 0 {
+            return &after_attr[i + 1..];
+        }
+        i += 1;
+    }
+    ""
 }
 
 fn assert_build_rs_has_no_forbidden_ids(crate_root: &Path) {
@@ -761,6 +825,54 @@ fn grant_send_refuses_non_tty_stdin_and_succeeds_on_a_pty() {
     assert!(!state.join("imsgd-send-grant.json").exists());
     assert!(daemon.mock_sends().is_empty());
 
+    let crafted = rpc_call(
+        &daemon.socket_path,
+        "prepare_send",
+        json!({
+            "to": ["tel:+15550100"],
+            "text": "body\u{1b}[31mRED\rINJECT",
+            "subject": "sub\u{1b}[0m\rject"
+        }),
+    )
+    .unwrap();
+    let crafted_id = crafted["draft_id"].as_str().unwrap().to_string();
+    rpc_call(
+        &daemon.socket_path,
+        "request_approval",
+        json!({"draft_id": crafted_id}),
+    )
+    .unwrap();
+    let (mut master, slave) = open_pty_pair();
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_imsgd"))
+        .args(["grant-send", &crafted_id])
+        .env_remove("XDG_RUNTIME_DIR")
+        .env("IMSG_STATE_DIR", &state)
+        .env("IMSG_RUNTIME_DIR", state.join("run"))
+        .stdin(slave)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("crafted grant-send under pty");
+    let child = ChildGuard::new(child);
+    use std::io::Write;
+    master
+        .write_all(b"n\n")
+        .expect("decline crafted grant on pty");
+    let crafted_declined = child
+        .wait_with_output()
+        .expect("crafted grant-send decline output");
+    let crafted_err = String::from_utf8_lossy(&crafted_declined.stderr);
+    assert!(
+        !crafted_err.as_bytes().contains(&0x1b),
+        "preview must not contain ESC: {crafted_err:?}"
+    );
+    assert!(
+        !crafted_err.contains('\r'),
+        "preview must not contain CR: {crafted_err:?}"
+    );
+    assert!(!state.join("imsgd-send-grant.json").exists());
+    assert!(daemon.mock_sends().is_empty());
+
     let (mut master, slave) = open_pty_pair();
     assert!(slave.is_terminal());
     let child = std::process::Command::new(env!("CARGO_BIN_EXE_imsgd"))
@@ -774,7 +886,6 @@ fn grant_send_refuses_non_tty_stdin_and_succeeds_on_a_pty() {
         .spawn()
         .expect("grant-send under pty");
     let child = ChildGuard::new(child);
-    use std::io::Write;
     master.write_all(b"n\n").expect("decline grant on pty");
     let declined = child.wait_with_output().expect("grant-send decline output");
     assert!(
@@ -1032,80 +1143,4 @@ fn unimplemented_mutations_return_offline_without_consuming_approval() {
     )
     .unwrap_err();
     assert_eq!(typing.body.code, "IMSG_COURIER_OFFLINE");
-}
-
-fn grant_for(daemon: &Daemon, state: &Path, prepare: Value) -> (String, Value) {
-    let draft = call(daemon, "prepare_send", prepare).unwrap();
-    let draft_id = draft["draft_id"].as_str().unwrap().to_string();
-    call(daemon, "request_approval", json!({"draft_id": draft_id})).unwrap();
-    write_send_grant_fixture(state, &draft);
-    let granted = call(daemon, "operator.grant_send", json!({"draft_id": draft_id})).unwrap();
-    (granted["approval_id"].as_str().unwrap().to_string(), draft)
-}
-
-#[test]
-fn send_paths_check_courier_before_consuming_approval() {
-    let state = temp_state();
-    seed_registered(&state);
-    let outbox = state.join("outbox");
-    std::fs::create_dir_all(&outbox).unwrap();
-    std::fs::set_permissions(&outbox, std::fs::Permissions::from_mode(0o700)).unwrap();
-    std::fs::write(outbox.join("note.txt"), b"courier-bytes").unwrap();
-    let daemon = start_mock(&state);
-
-    let (send_approval, _) = grant_for(
-        &daemon,
-        &state,
-        json!({"to": ["alice@example.com"], "text": "offline-send"}),
-    );
-    daemon.set_courier_available(false);
-    let send_params = json!({
-        "to": ["alice@example.com"],
-        "text": "offline-send",
-        "approval_id": send_approval
-    });
-    let err = call(&daemon, "send_message", send_params.clone()).unwrap_err();
-    assert_eq!(err.body.code, "IMSG_COURIER_OFFLINE");
-    let again = call(&daemon, "send_message", send_params.clone()).unwrap_err();
-    assert_eq!(again.body.code, "IMSG_COURIER_OFFLINE");
-    assert!(daemon.mock_sends().is_empty());
-    daemon.set_courier_available(true);
-    let sent = call(&daemon, "send_message", send_params).unwrap();
-    assert_eq!(sent["submitted"], true);
-
-    let (attach_approval, _) = grant_for(
-        &daemon,
-        &state,
-        json!({
-            "action": "send_attachment",
-            "to": ["alice@example.com"],
-            "file_ref": "note.txt",
-            "caption": "offline-attach"
-        }),
-    );
-    daemon.set_courier_available(false);
-    let attach_params = json!({
-        "to": ["alice@example.com"],
-        "file_ref": "note.txt",
-        "caption": "offline-attach",
-        "approval_id": attach_approval
-    });
-    let err = call(&daemon, "send_attachment", attach_params.clone()).unwrap_err();
-    assert_eq!(err.body.code, "IMSG_COURIER_OFFLINE");
-    let again = call(&daemon, "send_attachment", attach_params.clone()).unwrap_err();
-    assert_eq!(again.body.code, "IMSG_COURIER_OFFLINE");
-    daemon.set_courier_available(true);
-    let attached = call(&daemon, "send_attachment", attach_params).unwrap();
-    assert_eq!(attached["file_name"], "note.txt");
-
-    let (loop_approval, _) = grant_for(&daemon, &state, json!({"action": "loopback"}));
-    daemon.set_courier_available(false);
-    let loop_params = json!({"mode": "loopback", "approval_id": loop_approval});
-    let err = call(&daemon, "verify", loop_params.clone()).unwrap_err();
-    assert_eq!(err.body.code, "IMSG_COURIER_OFFLINE");
-    let again = call(&daemon, "verify", loop_params.clone()).unwrap_err();
-    assert_eq!(again.body.code, "IMSG_COURIER_OFFLINE");
-    daemon.set_courier_available(true);
-    let looped = call(&daemon, "verify", loop_params).unwrap();
-    assert_eq!(looped["ok"], true);
 }

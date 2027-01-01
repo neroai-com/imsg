@@ -33,6 +33,7 @@ pub trait RenewalRegistrar: Send {
 pub trait AccountBackend: Send {
     fn courier_state(&self) -> &'static str;
     fn courier_available(&self) -> bool;
+    #[cfg(test)]
     fn set_courier_available(&self, _available: bool) {}
     fn login_calls(&self) -> usize;
     fn register_calls(&self) -> usize;
@@ -89,6 +90,7 @@ impl AccountBackend for MockBackend {
     fn courier_available(&self) -> bool {
         self.available.load(Ordering::SeqCst)
     }
+    #[cfg(test)]
     fn set_courier_available(&self, available: bool) {
         self.available.store(available, Ordering::SeqCst);
     }

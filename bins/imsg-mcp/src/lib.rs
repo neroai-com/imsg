@@ -18,20 +18,53 @@ const LICENSE_TEXT: &str = include_str!("../LICENSE");
 const NOTICE_TEXT: &str = include_str!("../NOTICE");
 
 const COOKBOOK: &[(&str, &str)] = &[
-    ("01", include_str!("../../../docs/01-architecture-overview.md")),
+    (
+        "01",
+        include_str!("../../../docs/01-architecture-overview.md"),
+    ),
     ("02", include_str!("../../../docs/02-adi-and-anisette.md")),
     ("03", include_str!("../../../docs/03-nac-absinthe.md")),
-    ("04", include_str!("../../../docs/04-grandslam-srp-and-2fa.md")),
-    ("05", include_str!("../../../docs/05-mme-delegates-and-tokens.md")),
-    ("06", include_str!("../../../docs/06-ids-registration-and-baa.md")),
-    ("07", include_str!("../../../docs/07-apns-courier-transport.md")),
-    ("08", include_str!("../../../docs/08-message-crypto-ngm-and-pq3.md")),
-    ("09", include_str!("../../../docs/09-imessage-wire-and-features.md")),
+    (
+        "04",
+        include_str!("../../../docs/04-grandslam-srp-and-2fa.md"),
+    ),
+    (
+        "05",
+        include_str!("../../../docs/05-mme-delegates-and-tokens.md"),
+    ),
+    (
+        "06",
+        include_str!("../../../docs/06-ids-registration-and-baa.md"),
+    ),
+    (
+        "07",
+        include_str!("../../../docs/07-apns-courier-transport.md"),
+    ),
+    (
+        "08",
+        include_str!("../../../docs/08-message-crypto-ngm-and-pq3.md"),
+    ),
+    (
+        "09",
+        include_str!("../../../docs/09-imessage-wire-and-features.md"),
+    ),
     ("10", include_str!("../../../docs/10-mmcs-attachments.md")),
-    ("11", include_str!("../../../docs/11-cloudkit-messages-and-pcs.md")),
-    ("12", include_str!("../../../docs/12-key-transparency-sender-key-and-ecosystem.md")),
-    ("13", include_str!("../../../docs/13-setup-and-baa-helper-guide.md")),
-    ("14", include_str!("../../../docs/14-phone-number-registration.md")),
+    (
+        "11",
+        include_str!("../../../docs/11-cloudkit-messages-and-pcs.md"),
+    ),
+    (
+        "12",
+        include_str!("../../../docs/12-key-transparency-sender-key-and-ecosystem.md"),
+    ),
+    (
+        "13",
+        include_str!("../../../docs/13-setup-and-baa-helper-guide.md"),
+    ),
+    (
+        "14",
+        include_str!("../../../docs/14-phone-number-registration.md"),
+    ),
 ];
 
 /// Resolve the daemon socket path.
@@ -90,10 +123,7 @@ pub fn handle_line(socket: &std::path::Path, line: &str) -> Option<String> {
     };
     let id = req.get("id").cloned();
     let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
-    if id.is_none() {
-        return None;
-    }
-    let id = id.unwrap();
+    let id = id?;
     let params = req.get("params").cloned().unwrap_or(json!({}));
     let result = match method {
         "initialize" => Ok(initialize_result(&params)),
@@ -154,12 +184,8 @@ fn tools_call(socket: &std::path::Path, params: &Value) -> Result<Value, Value> 
             ),
         ));
     }
-    let method = tool_to_method(name).ok_or_else(|| {
-        tool_error(
-            "IMSG_INVALID_ARGUMENT",
-            format!("unknown tool {name}"),
-        )
-    })?;
+    let method = tool_to_method(name)
+        .ok_or_else(|| tool_error("IMSG_INVALID_ARGUMENT", format!("unknown tool {name}")))?;
     match rpc_call(socket, method, args) {
         Ok(value) => {
             let value = scrub(value);
@@ -285,26 +311,56 @@ fn tool_catalog() -> Vec<Value> {
         ("imsg_doctor", "Read-only health checks; no secrets"),
         ("imsg_status", "Lifecycle and courier status"),
         ("imsg_handles", "Confirmed and candidate handles"),
-        ("imsg_query_peer", "Peer capabilities; tokens omitted; kt_verified is null"),
+        (
+            "imsg_query_peer",
+            "Peer capabilities; tokens omitted; kt_verified is null",
+        ),
         ("imsg_list_chats", "Local chat list"),
         ("imsg_history", "Local chat history"),
         ("imsg_get_message", "One stored message"),
-        ("imsg_verify", "baa_only, reachability, or approval-gated loopback"),
-        ("imsg_guard_status", "Login/register circuit-breaker counters"),
-        ("imsg_prepare_send", "Validate and render a draft; does not send"),
-        ("imsg_request_approval", "Request human approval for a draft; does not grant"),
-        ("imsg_send_message", "Send a message; requires single-use approval_id"),
-        ("imsg_send_attachment", "Send a file from the outbox; requires approval_id"),
+        (
+            "imsg_verify",
+            "baa_only, reachability, or approval-gated loopback",
+        ),
+        (
+            "imsg_guard_status",
+            "Login/register circuit-breaker counters",
+        ),
+        (
+            "imsg_prepare_send",
+            "Validate and render a draft; does not send",
+        ),
+        (
+            "imsg_request_approval",
+            "Request human approval for a draft; does not grant",
+        ),
+        (
+            "imsg_send_message",
+            "Send a message; requires single-use approval_id",
+        ),
+        (
+            "imsg_send_attachment",
+            "Send a file from the outbox; requires approval_id",
+        ),
         ("imsg_react", "Tapback; requires approval_id"),
         ("imsg_send_receipt", "Delivery/read receipt"),
         ("imsg_edit_message", "Edit; requires approval_id"),
         ("imsg_unsend_message", "Unsend; requires approval_id"),
         ("imsg_typing", "Typing indicator"),
         ("imsg_group_rename", "Rename group; requires approval_id"),
-        ("imsg_group_participants", "Change participants; requires approval_id"),
-        ("imsg_group_photo", "Set or clear group photo; requires approval_id"),
+        (
+            "imsg_group_participants",
+            "Change participants; requires approval_id",
+        ),
+        (
+            "imsg_group_photo",
+            "Set or clear group photo; requires approval_id",
+        ),
         ("imsg_mark_chat_read", "Mark a local chat read"),
-        ("imsg_download_attachment", "Save an attachment into the inbox"),
+        (
+            "imsg_download_attachment",
+            "Save an attachment into the inbox",
+        ),
         ("imsg_events_since", "Redacted event log page"),
     ];
     names

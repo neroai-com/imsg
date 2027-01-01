@@ -1,7 +1,7 @@
 //! `imsgd` account daemon and operator grant helper.
 
 use imsgd::daemon::{write_send_grant_file, Daemon, DaemonConfig};
-use imsgd::paths::{resolve_runtime_dir, resolve_state_dir, socket_path};
+use imsgd::paths::{escape_preview_text, resolve_runtime_dir, resolve_state_dir, socket_path};
 use std::env;
 use std::process::ExitCode;
 
@@ -19,32 +19,32 @@ fn print_grant_preview(draft: &serde_json::Value) {
                     .as_str()
                     .map(str::to_string)
                     .unwrap_or_else(|| recipient.to_string());
-                eprintln!("    {text}");
+                eprintln!("    {}", escape_preview_text(&text));
             }
         }
         _ => eprintln!("    (none)"),
     }
     let body = preview.get("body").and_then(|v| v.as_str()).unwrap_or("");
     eprintln!("  body:");
-    eprintln!("{body}");
+    eprintln!("{}", escape_preview_text(body));
     let subject = preview
         .get("subject")
         .and_then(|v| v.as_str())
         .unwrap_or("");
     eprintln!("  subject:");
-    eprintln!("{subject}");
+    eprintln!("{}", escape_preview_text(subject));
     if let Some(action) = preview.get("action").and_then(|v| v.as_str()) {
         eprintln!("  action: {action}");
     }
     if let Some(file_ref) = preview.get("file_ref").and_then(|v| v.as_str()) {
-        eprintln!("  file_ref: {file_ref}");
+        eprintln!("  file_ref: {}", escape_preview_text(file_ref));
     }
     if let Some(file_sha256) = preview.get("file_sha256").and_then(|v| v.as_str()) {
         eprintln!("  file_sha256: {file_sha256}");
     }
     if let Some(caption) = preview.get("caption").and_then(|v| v.as_str()) {
         eprintln!("  caption:");
-        eprintln!("{caption}");
+        eprintln!("{}", escape_preview_text(caption));
     }
     if let Some(payload) = preview.get("payload") {
         eprintln!("  payload: {payload}");
@@ -61,7 +61,7 @@ fn print_grant_preview(draft: &serde_json::Value) {
                     .and_then(|v| v.as_u64())
                     .map(|n| n.to_string())
                     .unwrap_or_else(|| "unknown".into());
-                eprintln!("  attachment: {name} ({size} bytes)");
+                eprintln!("  attachment: {} ({size} bytes)", escape_preview_text(name));
             }
         }
         _ => eprintln!("  attachments: none"),

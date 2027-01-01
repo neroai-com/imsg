@@ -92,35 +92,82 @@ pub fn refuse_state_dir_for_runtime(state_dir: &Path) -> Result<()> {
     if state_dir.exists() {
         refuse_grant_dir(state_dir)?;
     }
-    refuse_world_writable_parent(state_dir)
+    refuse_ancestors(state_dir)
 }
 
-fn refuse_world_writable_parent(dir: &Path) -> Result<()> {
-    let Some(parent) = dir.parent() else {
-        return Ok(());
-    };
-    if !parent.exists() {
-        return Ok(());
-    }
-    use std::os::unix::fs::PermissionsExt;
-    let mode = std::fs::metadata(parent)
-        .map_err(|e| {
-            DaemonError::new(
-                "IMSG_INVALID_ARGUMENT",
-                format!("stat state directory parent: {e}"),
-                false,
-            )
-        })?
-        .permissions()
-        .mode();
-    if mode & 0o002 != 0 {
+/// Injected ancestor metadata check. World-writable is allowed only with the
+/// sticky bit, and the owner must be root or the daemon UID.
+pub fn refuse_ancestor_meta(uid: u32, mode: u32, daemon_uid: u32) -> Result<()> {
+    if uid != 0 && uid != daemon_uid {
         return Err(DaemonError::new(
             "IMSG_INVALID_ARGUMENT",
-            "state directory parent is world-writable",
+            "directory ancestor is not owned by root or the daemon user",
+            false,
+        ));
+    }
+    if mode & 0o002 != 0 && mode & 0o1000 == 0 {
+        return Err(DaemonError::new(
+            "IMSG_INVALID_ARGUMENT",
+            "directory ancestor is world-writable without the sticky bit",
             false,
         ));
     }
     Ok(())
+}
+
+/// Walk every ancestor of `dir` after canonicalize.
+pub fn refuse_ancestors(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let daemon_uid = rustix::process::geteuid().as_raw();
+    let mut cursor = if dir.exists() {
+        dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf())
+    } else {
+        dir.to_path_buf()
+    };
+    // Ancestors are the parents. The directory itself is checked by the caller.
+    if !cursor.pop() {
+        return Ok(());
+    }
+    loop {
+        if cursor.exists() {
+            let canon = cursor.canonicalize().unwrap_or_else(|_| cursor.clone());
+            for ancestor in canon.ancestors() {
+                if ancestor.as_os_str().is_empty() {
+                    continue;
+                }
+                let meta = std::fs::symlink_metadata(ancestor).map_err(|e| {
+                    DaemonError::new(
+                        "IMSG_INVALID_ARGUMENT",
+                        format!("stat ancestor {}: {e}", ancestor.display()),
+                        false,
+                    )
+                })?;
+                refuse_ancestor_meta(meta.uid(), meta.mode(), daemon_uid)?;
+            }
+            return Ok(());
+        }
+        if !cursor.pop() {
+            return Ok(());
+        }
+    }
+}
+
+/// Replace C0 (except newline), DEL, and C1 so a grant preview cannot emit
+/// terminal control sequences.
+pub fn escape_preview_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        let code = ch as u32;
+        let c0 = code <= 0x1f && ch != '\n';
+        let del = code == 0x7f;
+        let c1 = (0x80..=0x9f).contains(&code);
+        if c0 || del || c1 {
+            out.push_str(&format!("\\x{code:02x}"));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn refuse_unsafe_runtime_dir(dir: &Path) -> Result<()> {
@@ -153,6 +200,7 @@ fn refuse_unsafe_runtime_dir(dir: &Path) -> Result<()> {
             ));
         }
     }
+    refuse_ancestors(dir)?;
     Ok(())
 }
 
@@ -201,7 +249,7 @@ pub fn refuse_grant_dir(dir: &Path) -> Result<()> {
             false,
         ));
     }
-    refuse_world_writable_parent(dir)?;
+    refuse_ancestors(dir)?;
     Ok(())
 }
 
@@ -612,5 +660,66 @@ mod tests {
             let _ = std::fs::remove_file(&link);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn ancestor_metadata_refuses_world_writable_without_sticky_or_foreign_owner() {
+        let daemon = 1000;
+        refuse_ancestor_meta(0, 0o755, daemon).unwrap();
+        refuse_ancestor_meta(daemon, 0o700, daemon).unwrap();
+        refuse_ancestor_meta(0, 0o1777, daemon).unwrap();
+        let world = refuse_ancestor_meta(daemon, 0o777, daemon).unwrap_err();
+        assert!(
+            world.body.message.contains("world-writable"),
+            "{}",
+            world.body.message
+        );
+        let foreign = refuse_ancestor_meta(daemon + 1, 0o755, daemon).unwrap_err();
+        assert!(
+            foreign.body.message.contains("owned"),
+            "{}",
+            foreign.body.message
+        );
+    }
+
+    #[test]
+    fn grant_dir_refuses_world_writable_grandparent() {
+        let root = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".into()))
+            .join(".cache")
+            .join("imsgd-tests");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let grand = root.join(format!("ww-grand-{nanos}-{}", std::process::id()));
+        let parent = grand.join("parent");
+        let dir = parent.join("state");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&grand, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let err = refuse_grant_dir(&dir).unwrap_err();
+        let _ = std::fs::set_permissions(&grand, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::remove_dir_all(&grand);
+        assert_eq!(err.body.code, "IMSG_INVALID_ARGUMENT");
+        assert!(
+            err.body.message.contains("world-writable"),
+            "{}",
+            err.body.message
+        );
+    }
+
+    #[test]
+    fn preview_escape_replaces_c0_del_and_c1() {
+        let raw = "ok\u{1b}[31mred\r\u{7f}\u{9b}end\nkeep";
+        let escaped = escape_preview_text(raw);
+        assert!(!escaped.contains('\u{1b}'), "{escaped:?}");
+        assert!(!escaped.contains('\r'), "{escaped:?}");
+        assert!(!escaped.contains('\u{7f}'), "{escaped:?}");
+        assert!(!escaped.contains('\u{9b}'), "{escaped:?}");
+        assert!(escaped.contains('\n'), "{escaped:?}");
+        assert!(escaped.contains("keep"), "{escaped:?}");
     }
 }
