@@ -1,0 +1,139 @@
+//! Offline MCP stdio tests against a mock daemon.
+
+use imsg_mcp::handle_line;
+use imsgd::daemon::{Daemon, DaemonConfig};
+use imsgd::redact::secret_keys_in;
+use serde_json::{json, Value};
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn temp_state() -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("imsg-mcp-test-{nanos}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let ledger = dir.join("attempt_ledger.json");
+    std::fs::write(&ledger, b"{}").unwrap();
+    std::fs::set_permissions(&ledger, std::fs::Permissions::from_mode(0o600)).unwrap();
+    dir
+}
+
+fn start_mock(state: &std::path::Path) -> Daemon {
+    let daemon = Daemon::start(DaemonConfig {
+        state_dir: state.to_path_buf(),
+        runtime_dir: state.join("run"),
+        mock: true,
+    })
+    .unwrap();
+    daemon.serve_background();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    daemon
+}
+
+fn call(socket: &std::path::Path, id: i64, method: &str, params: Value) -> Value {
+    let line = json!({"jsonrpc":"2.0","id": id, "method": method, "params": params}).to_string();
+    let resp = handle_line(socket, &line).expect("response");
+    serde_json::from_str(&resp).unwrap()
+}
+
+#[test]
+fn initialize_and_tools_list_hide_operator_tools() {
+    let state = temp_state();
+    let daemon = start_mock(&state);
+    let init = call(
+        &daemon.socket_path,
+        1,
+        "initialize",
+        json!({"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}),
+    );
+    assert_eq!(init["result"]["serverInfo"]["name"], "imsg-mcp");
+    assert!(init["result"]["capabilities"].get("logging").is_none());
+    let tools = call(&daemon.socket_path, 2, "tools/list", json!({}));
+    let names: Vec<String> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_string())
+        .collect();
+    assert!(names.contains(&"imsg_doctor".into()));
+    assert!(names.contains(&"imsg_prepare_send".into()));
+    assert!(!names.iter().any(|n| n.contains("operator")));
+}
+
+#[test]
+fn operator_tool_call_is_refused() {
+    let state = temp_state();
+    let daemon = start_mock(&state);
+    let resp = call(
+        &daemon.socket_path,
+        3,
+        "tools/call",
+        json!({"name": "imsg_operator_login_begin", "arguments": {}}),
+    );
+    assert_eq!(resp["result"]["isError"], true);
+    let msg = resp["result"]["structuredContent"]["message"]
+        .as_str()
+        .unwrap_or("");
+    assert!(msg.contains("interactive"));
+}
+
+#[test]
+fn doctor_and_query_peer_scan_clean() {
+    let state = temp_state();
+    let daemon = start_mock(&state);
+    for name in ["imsg_doctor", "imsg_status", "imsg_guard_status"] {
+        let resp = call(
+            &daemon.socket_path,
+            5,
+            "tools/call",
+            json!({"name": name, "arguments": {}}),
+        );
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        let structured = &resp["result"]["structuredContent"];
+        assert!(secret_keys_in(structured).is_empty(), "{structured}");
+        assert!(secret_keys_in(&resp).is_empty(), "{resp}");
+    }
+    let peer = call(
+        &daemon.socket_path,
+        6,
+        "tools/call",
+        json!({"name": "imsg_query_peer", "arguments": {"handle": "bob@example.com"}}),
+    );
+    assert_eq!(peer["result"]["structuredContent"]["kt_verified"], Value::Null);
+    assert_eq!(
+        peer["result"]["structuredContent"]["handle"],
+        "mailto:bob@example.com"
+    );
+}
+
+#[test]
+fn password_tool_argument_is_rejected() {
+    let state = temp_state();
+    let daemon = start_mock(&state);
+    let resp = call(
+        &daemon.socket_path,
+        7,
+        "tools/call",
+        json!({"name": "imsg_doctor", "arguments": {"password": "x"}}),
+    );
+    assert_eq!(resp["result"]["isError"], true);
+}
+
+#[test]
+fn license_resource_includes_section_2() {
+    let state = temp_state();
+    let daemon = start_mock(&state);
+    let resp = call(
+        &daemon.socket_path,
+        8,
+        "resources/read",
+        json!({"uri": "imsg://license"}),
+    );
+    let text = resp["result"]["contents"][0]["text"].as_str().unwrap();
+    assert!(text.contains("NO CLAUDE EXCLUSION"));
+    assert!(text.contains("open-madrid"));
+}

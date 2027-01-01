@@ -25,6 +25,7 @@ Step-by-step protocol specification and reverse-engineering reference for every 
 | `14` | [Phone Number (`tel:`) Registration](14-phone-number-registration.md) | `IDSSMSRegistrationCenter`, `REG-REQ`/`REG-RESP`, `id-authenticate-P`, periodic re-check | `src/sms_reg.rs`, `src/ids.rs` |
 | `15` | [Workspace Crates, `clearadi-server`, and WASM](15-workspace-crates-and-clearadi-server.md) | Standalone `apple-adi` / `apple-nac`, Anisette v1/v3 HTTP server, `worker/` | `crates/apple-adi/`, `crates/apple-nac/`, `bins/clearadi-server/`, `worker/` |
 | `16` | [iCloud Keychain, KT, Focus CLI, and Daemons](16-icloud-keychain-kt-and-daemon-deployment.md) | `imsg anisette`, `imsg icloud`, `imsg kt`, `imsg focus`, Docker / `systemd` / `launchd` | `src/bin/imsg.rs`, `deploy/` |
+| `17` | [Running `imsgd` and `imsg-mcp` locally](17-imsgd-and-imsg-mcp.md) | Account daemon, stdio MCP front end, human send approvals, MITNC-1.0 Excluded-Party guardrail | `bins/imsgd/`, `bins/imsg-mcp/` |
 
 ## Reading Conventions
 

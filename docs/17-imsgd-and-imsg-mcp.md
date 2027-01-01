@@ -1,0 +1,104 @@
+# Chapter 17: Running `imsgd` and `imsg-mcp` locally
+
+`imsgd` is the long-lived account daemon. It is the only supported owner of one `IMSG_STATE_DIR`. `imsg-mcp` is a thin stdio MCP front end that talks to that daemon over a local Unix socket. Streamable HTTP is a later change.
+
+This software is licensed under **MITNC-1.0**. Section 2 excludes Anthropic, PBC and systems it owns, operates, or controls, including Claude, Claude Code, and ClaudeBot. Do not use those systems to build, run, or extend `imsg`, `imsgd`, `imsg-mcp`, or any derivative. See `LICENSE` and `NOTICE`. The MCP resource `imsg://license` returns the same texts.
+
+## Guardrails
+
+- One daemon per state directory. `imsgd` holds the existing `StateDirLock` (`<state_dir>/.imsg.lock`) for its lifetime. A second `imsgd` exits with `IMSG_STATE_LOCKED`.
+- Stop `imsg listen` / `imsg send` before starting `imsgd` on the same state directory. The CLI already takes the same lock for mutating commands.
+- The daemon and MCP server never create `imsg approve` files. Only interactive `imsg approve` on a terminal writes those circuit-breaker approvals.
+- Apple ID passwords, 2FA codes, tokens, certificates, and BAA material are never tool arguments and never appear in tool output. Key Transparency is reported as `kt_verified: null`.
+- Login and `register --force` stay on the interactive CLI. MCP operator tools are not listed and are refused with a pointer to `imsg`.
+- Sends require a draft from `imsg_prepare_send` and a single-use approval bound to that draft hash. The agent cannot grant the approval.
+
+## Build
+
+Requires Rust 1.89+ and `protoc`.
+
+```bash
+cargo build --locked -p imsgd -p imsg-mcp
+```
+
+New crates ship byte-identical copies of the repository `LICENSE` and `NOTICE`.
+
+## Start the daemon
+
+Complete interactive setup first (`imsg setup`, then `imsg doctor`). Then:
+
+```bash
+export IMSG_STATE_DIR="$HOME/.local/share/imsg"
+# optional: export IMSG_RUNTIME_DIR="$XDG_RUNTIME_DIR/imsg"
+./target/debug/imsgd
+```
+
+On start the daemon:
+
+1. Refuses to run if the state directory is inside a Git work tree.
+2. Takes `StateDirLock`.
+3. Refuses group/other-readable secret files.
+4. Rejects a configured BAA signer URL that uses `http://` to a non-loopback host (`IMSG_BAA_SIGNER_INSECURE_URL`). Loopback checks parse the URL and compare `IpAddr::is_loopback()` or the exact host `localhost`.
+5. Binds a Unix domain socket at `$IMSG_RUNTIME_DIR/imsgd.sock`, else `$XDG_RUNTIME_DIR/imsg/imsgd.sock`, else `<state_dir>/run/imsgd.sock`. The runtime directory is `0700` and the socket is `0600`. There is no localhost TCP or HTTP listener.
+
+IPC is newline-delimited JSON-RPC 2.0. On accept, the daemon reads peer credentials (`SO_PEERCRED` on Linux via `rustix`, `getpeereid` on macOS) and requires the peer uid to equal the daemon uid.
+
+Logs and the redacted event log live under the `0700` state directory (`imsgd-events.jsonl`), never `/tmp`.
+
+`--mock` is an offline test backend. It never contacts Apple.
+
+## Start the MCP front end
+
+`imsg-mcp` does not embed a second daemon. Start `imsgd` first.
+
+Example MCP client config:
+
+```json
+{
+  "mcpServers": {
+    "imsg": {
+      "command": "/absolute/path/to/imsg-mcp",
+      "env": {
+        "IMSG_STATE_DIR": "/absolute/path/to/state"
+      }
+    }
+  }
+}
+```
+
+stdout carries only MCP JSON-RPC. Diagnostics go to stderr and are redacted.
+
+Read-only tools (`imsg_doctor`, `imsg_status`, `imsg_handles`, `imsg_query_peer`, `imsg_list_chats`, `imsg_history`, `imsg_get_message`, `imsg_guard_status`) need no approval. Handles are normalized to `mailto:` or `tel:`.
+
+## Human approval for a send
+
+1. The agent calls `imsg_prepare_send`. The daemon returns `{ draft_id, preview, expires_at, draft_hash }` and does not send.
+2. The agent calls `imsg_request_approval` with that `draft_id`. The result is `pending`. The agent cannot grant it.
+3. The account owner, on a terminal, runs:
+
+```bash
+imsgd grant-send <draft_id>
+```
+
+`grant-send` refuses unless stdin is a terminal. It writes a single-use `0600` grant file that the daemon consumes. That file is not an `imsg approve` circuit-breaker approval.
+4. The agent calls `imsg_request_approval` again and receives `approval_id`.
+5. The agent calls `imsg_send_message` with that `approval_id`. The approval is single-use and bound to the draft hash. Sends always take the library path equivalent to `--retry-5032` (one re-query on status 5032).
+
+## Operator lifecycle
+
+Provision, login, 2FA, auth-cert, push import, register, renew, and `register --force` stay on the interactive `imsg` CLI. The daemon reuses the PR #2 `AttemptLedger` and refuses login/register loops, redundant registration, and force registration. Passwords are never accepted over IPC.
+
+## Resources
+
+| URI | Content |
+| --- | --- |
+| `imsg://account/status` | Same as `imsg_status` |
+| `imsg://account/doctor` | Same as `imsg_doctor` |
+| `imsg://chats` | Chat list |
+| `imsg://chats/{chat_id}` | Recent messages |
+| `imsg://messages/{guid}` | One stored message |
+| `imsg://events?after={seq}` | Redacted event log page |
+| `imsg://docs/cookbook/{01..14}` | Cookbook chapter text |
+| `imsg://license` | `LICENSE` and `NOTICE` |
+
+No resource returns state-file contents, keys, certificates, tokens, push tokens, or BAA material.

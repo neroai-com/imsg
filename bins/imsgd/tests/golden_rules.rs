@@ -1,0 +1,345 @@
+//! Offline golden-rule tests for `imsgd`. No Apple endpoints.
+
+use imsgd::daemon::{rpc_call, write_send_grant_file_unchecked, Daemon, DaemonConfig};
+use imsgd::peercred::authorize_uids;
+use imsgd::redact::secret_keys_in;
+use serde_json::{json, Value};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn temp_state() -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("imsgd-test-{nanos}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    dir
+}
+
+fn start_mock(state: &Path) -> Daemon {
+    let runtime = state.join("run");
+    let daemon = Daemon::start(DaemonConfig {
+        state_dir: state.to_path_buf(),
+        runtime_dir: runtime,
+        mock: true,
+    })
+    .expect("daemon start");
+    daemon.serve_background();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    daemon
+}
+
+fn seed_ledger(state: &Path) {
+    let path = state.join("attempt_ledger.json");
+    std::fs::write(&path, b"{}").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+fn seed_registered(state: &Path) {
+    seed_ledger(state);
+    let client = br#"{"login":{"dsid":"1","adsid":"a","idms_token":"x","pet_token":"x","session_key":"YQ==","cookie":"c","service_tokens":{},"needs_2fa":false,"identity_token":"i"}}"#;
+    std::fs::write(state.join("client.json"), client).unwrap();
+    std::fs::set_permissions(
+        state.join("client.json"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    std::fs::write(state.join("ids_cert.der"), b"mock-cert").unwrap();
+    std::fs::set_permissions(
+        state.join("ids_cert.der"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    for name in [
+        "direct-state.json",
+        "ids_auth.json",
+        "push_identity.json",
+        "device.json",
+        "ngm_identity.json",
+    ] {
+        std::fs::write(state.join(name), b"{}").unwrap();
+        std::fs::set_permissions(state.join(name), std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    std::fs::write(
+        state.join("config.json"),
+        br#"{"default_handle":"mailto:me@example.com"}"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        state.join("config.json"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+}
+
+fn assert_no_secrets(value: &Value) {
+    let found = secret_keys_in(value);
+    assert!(found.is_empty(), "secret keys in output: {found:?} value={value}");
+}
+
+#[test]
+fn login_loop_is_refused_through_the_daemon() {
+    let state = temp_state();
+    seed_ledger(&state);
+    let daemon = start_mock(&state);
+    daemon
+        .call("operator.login", json!({}))
+        .expect("first login");
+    assert_eq!(daemon.mock_login_calls(), 1);
+    let err = daemon.call("operator.login", json!({})).unwrap_err();
+    assert!(
+        err.body.message.contains("refusing fresh login")
+            || err.body.code == "IMSG_LOGIN_COOLDOWN"
+    );
+    assert_eq!(daemon.mock_login_calls(), 1);
+}
+
+#[test]
+fn register_loop_is_refused_through_the_daemon() {
+    let state = temp_state();
+    seed_ledger(&state);
+    let daemon = start_mock(&state);
+    daemon
+        .call("operator.register", json!({}))
+        .expect("first register");
+    assert_eq!(daemon.mock_register_calls(), 1);
+    let err = daemon.call("operator.register", json!({})).unwrap_err();
+    assert_eq!(err.body.code, "IMSG_REGISTER_REFUSED_REDUNDANT");
+    assert_eq!(daemon.mock_register_calls(), 1);
+    assert_eq!(daemon.mock_force_register_calls(), 0);
+}
+
+#[test]
+fn force_register_is_hard_denied() {
+    let state = temp_state();
+    seed_ledger(&state);
+    let daemon = start_mock(&state);
+    let err = daemon
+        .call("operator.register", json!({"force": true}))
+        .unwrap_err();
+    assert_eq!(err.body.code, "IMSG_REGISTER_APPROVAL_REQUIRED");
+    let err = daemon
+        .call("operator.register_force", json!({}))
+        .unwrap_err();
+    assert!(err.body.message.contains("interactive"));
+    assert_eq!(daemon.mock_force_register_calls(), 0);
+}
+
+#[test]
+fn second_imsgd_fails_on_the_lock() {
+    let state = temp_state();
+    seed_ledger(&state);
+    let _first = start_mock(&state);
+    match Daemon::start(DaemonConfig {
+        state_dir: state.clone(),
+        runtime_dir: state.join("run2"),
+        mock: true,
+    }) {
+        Ok(_) => panic!("second daemon must fail on the state lock"),
+        Err(err) => assert_eq!(err.body.code, "IMSG_STATE_LOCKED"),
+    }
+}
+
+#[test]
+fn peer_uid_mismatch_is_rejected() {
+    let err = authorize_uids(1, 2).unwrap_err();
+    assert!(err.body.message.contains("peer uid"));
+}
+
+#[test]
+fn unapproved_send_is_refused() {
+    let state = temp_state();
+    seed_registered(&state);
+    let daemon = start_mock(&state);
+    let err = daemon
+        .call(
+            "send_message",
+            json!({"to": ["alice@example.com"], "text": "hi", "approval_id": "missing"}),
+        )
+        .unwrap_err();
+    assert_eq!(err.body.code, "IMSG_APPROVAL_REQUIRED");
+    assert!(daemon.mock_sends().is_empty());
+}
+
+#[test]
+fn approvals_are_single_use_and_bound_to_draft_hash() {
+    let state = temp_state();
+    seed_registered(&state);
+    let daemon = start_mock(&state);
+    let draft = daemon
+        .call(
+            "prepare_send",
+            json!({"to": ["alice@example.com"], "text": "hello"}),
+        )
+        .unwrap();
+    assert_no_secrets(&draft);
+    let draft_id = draft["draft_id"].as_str().unwrap();
+    let pending = daemon
+        .call("request_approval", json!({"draft_id": draft_id}))
+        .unwrap();
+    assert_eq!(pending["status"], "pending");
+    assert!(pending.get("approval_id").is_none());
+    let granted = daemon
+        .call("operator.grant_send", json!({"draft_id": draft_id}))
+        .unwrap();
+    let approval_id = granted["approval_id"].as_str().unwrap().to_string();
+
+    let mismatch = daemon
+        .call(
+            "send_message",
+            json!({"to": ["alice@example.com"], "text": "other", "approval_id": approval_id}),
+        )
+        .unwrap_err();
+    assert_eq!(mismatch.body.code, "IMSG_APPROVAL_INVALID");
+
+    let sent = daemon
+        .call(
+            "send_message",
+            json!({"to": ["alice@example.com"], "text": "hello", "approval_id": approval_id}),
+        )
+        .unwrap();
+    assert_no_secrets(&sent);
+    assert_eq!(sent["submitted"], true);
+    let sends = daemon.mock_sends();
+    assert_eq!(sends.len(), 1);
+    assert!(sends[0].used_5032_retry);
+    assert_eq!(sends[0].recipients, vec!["mailto:alice@example.com"]);
+
+    let reuse = daemon
+        .call(
+            "send_message",
+            json!({"to": ["alice@example.com"], "text": "hello", "approval_id": approval_id}),
+        )
+        .unwrap_err();
+    assert_eq!(reuse.body.code, "IMSG_APPROVAL_INVALID");
+}
+
+#[test]
+fn tool_outputs_contain_no_secret_keys() {
+    let state = temp_state();
+    seed_registered(&state);
+    let daemon = start_mock(&state);
+    for (method, params) in [
+        ("doctor", json!({})),
+        ("status", json!({})),
+        ("handles", json!({})),
+        ("query_peer", json!({"handle": "bob@example.com"})),
+        ("list_chats", json!({})),
+        ("guard_status", json!({})),
+        ("verify", json!({"mode": "baa_only"})),
+        ("events.since", json!({"seq": 0})),
+    ] {
+        let out = daemon.call(method, params).unwrap();
+        assert_no_secrets(&out);
+        if method == "query_peer" {
+            assert!(out["kt_verified"].is_null());
+        }
+        if method == "status" || method == "doctor" {
+            assert!(out["kt_verified"].is_null());
+        }
+    }
+}
+
+#[test]
+fn password_arguments_are_rejected() {
+    let state = temp_state();
+    seed_ledger(&state);
+    let daemon = start_mock(&state);
+    let err = daemon
+        .call("operator.login", json!({"password": "nope"}))
+        .unwrap_err();
+    assert_eq!(err.body.code, "IMSG_INVALID_ARGUMENT");
+    assert_eq!(daemon.mock_login_calls(), 0);
+}
+
+#[test]
+fn socket_rpc_round_trip_and_peercred() {
+    let state = temp_state();
+    seed_registered(&state);
+    let daemon = start_mock(&state);
+    let status = rpc_call(&daemon.socket_path, "status", json!({})).unwrap();
+    assert_no_secrets(&status);
+    assert_eq!(status["lifecycle_state"], "registered");
+}
+
+#[test]
+fn socket_grant_requires_operator_file() {
+    let state = temp_state();
+    seed_registered(&state);
+    let daemon = start_mock(&state);
+    let draft = rpc_call(
+        &daemon.socket_path,
+        "prepare_send",
+        json!({"to": ["tel:+15550100"], "text": "yo"}),
+    )
+    .unwrap();
+    let draft_id = draft["draft_id"].as_str().unwrap();
+    rpc_call(
+        &daemon.socket_path,
+        "request_approval",
+        json!({"draft_id": draft_id}),
+    )
+    .unwrap();
+    let err = rpc_call(
+        &daemon.socket_path,
+        "operator.grant_send",
+        json!({"draft_id": draft_id}),
+    )
+    .unwrap_err();
+    assert_eq!(err.body.code, "IMSG_APPROVAL_REQUIRED");
+    write_send_grant_file_unchecked(&state, draft_id).unwrap();
+    let granted = rpc_call(
+        &daemon.socket_path,
+        "operator.grant_send",
+        json!({"draft_id": draft_id}),
+    )
+    .unwrap();
+    assert!(granted.get("approval_id").is_some());
+}
+
+#[test]
+fn insecure_baa_url_fails_start() {
+    let state = temp_state();
+    seed_ledger(&state);
+    std::fs::write(
+        state.join("config.json"),
+        br#"{"baa_url":"http://evil.example/certs"}"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        state.join("config.json"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    match Daemon::start(DaemonConfig {
+        state_dir: state.clone(),
+        runtime_dir: state.join("run"),
+        mock: true,
+    }) {
+        Ok(_) => panic!("insecure BAA URL must fail daemon start"),
+        Err(err) => assert_eq!(err.body.code, "IMSG_BAA_SIGNER_INSECURE_URL"),
+    }
+}
+
+#[test]
+fn permissive_secret_file_fails_start() {
+    let state = temp_state();
+    seed_ledger(&state);
+    std::fs::write(state.join("client.json"), b"{}").unwrap();
+    std::fs::set_permissions(
+        state.join("client.json"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    match Daemon::start(DaemonConfig {
+        state_dir: state.clone(),
+        runtime_dir: state.join("run"),
+        mock: true,
+    }) {
+        Ok(_) => panic!("group/other-readable secret file must fail daemon start"),
+        Err(err) => assert!(err.body.message.contains("group/other")),
+    }
+}
