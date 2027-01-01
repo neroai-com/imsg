@@ -21,8 +21,8 @@ pub struct SendRecord {
 /// Non-force renewal handle reachable from `imsgd`.
 ///
 /// Addendum B.7: this trait has `renew` only. It has no force-register
-/// method and cannot call `cmd_register(..., force=true)`. Forced
-/// registration exists only on the interactive operator CLI.
+/// method and cannot take the interactive force-registration CLI path.
+/// Forced registration exists only on the interactive operator CLI.
 pub trait RenewalRegistrar: Send {
     fn renew(&mut self, dir: &Path) -> Result<Value>;
 }

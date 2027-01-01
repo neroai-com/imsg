@@ -8,7 +8,7 @@ This software is licensed under **MITNC-1.0**. Section 2 excludes Anthropic, PBC
 
 - One daemon per state directory. `imsgd` holds the existing `StateDirLock` (`<state_dir>/.imsg.lock`) for its lifetime. A second `imsgd` exits with `IMSG_STATE_LOCKED`.
 - Stop `imsg listen` / `imsg send` before starting `imsgd` on the same state directory. The CLI already takes the same lock for mutating commands.
-- The daemon and MCP server never create `imsg approve` files. Only interactive `imsg approve` on a terminal writes those circuit-breaker approvals. Neither crate calls, wraps, or re-exports an `imsg` approval-writing function.
+- The daemon and MCP server never create `imsg approve` files. Only interactive `imsg approve` on a terminal writes those circuit-breaker approvals. Neither crate's `src/` may name the CLI approval writers or force-register entry points; a golden-rule test scans those sources.
 - Apple ID passwords, 2FA codes, tokens, certificates, and BAA material are never tool arguments and never appear in tool output. Key Transparency is reported as `kt_verified: null`.
 - Login and `register --force` stay on the interactive CLI. MCP operator tools are not listed and are refused with a pointer to `imsg`.
 - `imsgd` and `imsg-mcp` hold no force-register method. The daemon registrar trait exposes `renew` only. Forced registration exists only on interactive `imsg register --force` after a terminal check and a single-use approval file.

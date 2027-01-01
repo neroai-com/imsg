@@ -234,6 +234,54 @@ fn daemon_cannot_create_approval_files() {
     assert_no_circuit_breaker_approvals(&state);
 }
 
+const FORBIDDEN_SOURCE_IDS: &[&str] = &[
+    "write_operator_approval",
+    "cmd_approve",
+    "mint_setup_relogin_approval",
+    "register_force",
+    "cmd_register",
+];
+
+fn collect_rs_sources(dir: &Path, out: &mut Vec<PathBuf>) {
+    let entries = std::fs::read_dir(dir).unwrap_or_else(|e| panic!("read {}: {e}", dir.display()));
+    for entry in entries {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            collect_rs_sources(&path, out);
+        } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+}
+
+fn assert_crate_src_has_no_forbidden_ids(crate_src: &Path) {
+    let mut files = Vec::new();
+    collect_rs_sources(crate_src, &mut files);
+    assert!(
+        !files.is_empty(),
+        "expected Rust sources under {}",
+        crate_src.display()
+    );
+    for path in files {
+        let text = std::fs::read_to_string(&path).unwrap();
+        for id in FORBIDDEN_SOURCE_IDS {
+            assert!(
+                !text.contains(id),
+                "{} references forbidden identifier {id}",
+                path.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn daemon_and_mcp_sources_do_not_reference_approval_writers_or_force_register() {
+    let imsgd_src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mcp_src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../imsg-mcp/src");
+    assert_crate_src_has_no_forbidden_ids(&imsgd_src);
+    assert_crate_src_has_no_forbidden_ids(&mcp_src);
+}
+
 #[test]
 fn second_imsgd_fails_on_the_lock() {
     let state = temp_state();
