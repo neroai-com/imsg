@@ -1951,18 +1951,13 @@ mod tests {
     }
 
     fn assert_tmp_grant_dir_refused(dir: &Path) {
-        struct RemoveOnDrop(PathBuf);
-        impl Drop for RemoveOnDrop {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let _guard = RemoveOnDrop(dir.to_path_buf());
-        std::fs::create_dir_all(dir).unwrap();
+        std::fs::create_dir(dir).unwrap();
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let err = refuse_grant_dir(dir).unwrap_err();
-        assert!(
-            err.body.message.contains("/tmp"),
+        assert_eq!(err.body.code, "IMSG_INVALID_ARGUMENT");
+        assert_eq!(
+            err.body.message,
+            "grant directory must not be under /tmp",
             "{}: {}",
             dir.display(),
             err.body.message
@@ -1971,21 +1966,33 @@ mod tests {
 
     #[test]
     fn grant_dir_under_tmp_is_refused() {
-        let dir =
+        struct RemoveOnDrop(PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let scratch =
             PathBuf::from("/tmp").join(crate::test_support::unique_scratch_name("imsgd-tmp-grant"));
-        assert_tmp_grant_dir_refused(&dir);
+        let _guard = RemoveOnDrop(scratch.clone());
+        std::fs::create_dir(&scratch).unwrap();
+        std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_tmp_grant_dir_refused(&scratch.join("grant"));
         #[cfg(target_os = "macos")]
         {
             let private = PathBuf::from("/private/tmp")
                 .join(crate::test_support::unique_scratch_name("imsgd-tmp-grant"));
-            assert_tmp_grant_dir_refused(&private);
+            let _private_guard = RemoveOnDrop(private.clone());
+            std::fs::create_dir(&private).unwrap();
+            std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert_tmp_grant_dir_refused(&private.join("grant"));
         }
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_temp_dir_grant_dir_0700_is_refused() {
-        let dir = std::env::temp_dir().join(crate::test_support::unique_scratch_name(
+        let scratch = std::env::temp_dir().join(crate::test_support::unique_scratch_name(
             "imsgd-macos-temp-grant",
         ));
         struct RemoveOnDrop(PathBuf);
@@ -1994,8 +2001,11 @@ mod tests {
                 let _ = std::fs::remove_dir_all(&self.0);
             }
         }
-        let _guard = RemoveOnDrop(dir.clone());
-        std::fs::create_dir_all(&dir).unwrap();
+        let _guard = RemoveOnDrop(scratch.clone());
+        std::fs::create_dir(&scratch).unwrap();
+        std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let dir = scratch.join("grant");
+        std::fs::create_dir(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(dir.starts_with(std::env::temp_dir()), "{}", dir.display());
         let err = refuse_grant_dir(&dir).unwrap_err();
@@ -2015,7 +2025,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_temp_dir_grant_dir_0755_is_refused_by_mode() {
-        let dir = std::env::temp_dir().join(crate::test_support::unique_scratch_name(
+        let scratch = std::env::temp_dir().join(crate::test_support::unique_scratch_name(
             "imsgd-macos-temp-grant-mode",
         ));
         struct RemoveOnDrop(PathBuf);
@@ -2024,8 +2034,11 @@ mod tests {
                 let _ = std::fs::remove_dir_all(&self.0);
             }
         }
-        let _guard = RemoveOnDrop(dir.clone());
-        std::fs::create_dir_all(&dir).unwrap();
+        let _guard = RemoveOnDrop(scratch.clone());
+        std::fs::create_dir(&scratch).unwrap();
+        std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let dir = scratch.join("grant");
+        std::fs::create_dir(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         let err = refuse_grant_dir(&dir).unwrap_err();
         assert_eq!(err.body.code, "IMSG_INVALID_ARGUMENT");

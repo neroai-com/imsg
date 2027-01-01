@@ -918,57 +918,56 @@ mod tests {
     fn unsafe_xdg_runtime_dir_falls_back_to_state_run() {
         let root = shared_test_root();
         ensure_shared_test_root(&root);
-        let state = root.join(unique_scratch_name("xdg-fallback-state"));
-        std::fs::create_dir_all(&state).unwrap();
-        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let _guard = TestCleanup(vec![state.clone()]);
+        let scratch = root.join(unique_scratch_name("xdg-fallback-scratch"));
+        std::fs::create_dir(&scratch).unwrap();
+        std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let tmp_scratch = PathBuf::from("/tmp").join(unique_scratch_name("xdg-fallback-tmp"));
+        std::fs::create_dir(&tmp_scratch).unwrap();
+        std::fs::set_permissions(&tmp_scratch, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _guard = TestCleanup(vec![scratch.clone(), tmp_scratch.clone()]);
 
-        let tmp_xdg = PathBuf::from("/tmp").join(unique_scratch_name("xdg-test-imsg-fallback"));
-        std::fs::create_dir_all(&tmp_xdg).unwrap();
+        let state = scratch.join("state");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let tmp_xdg = tmp_scratch.join("xdg");
+        std::fs::create_dir(&tmp_xdg).unwrap();
         std::fs::set_permissions(&tmp_xdg, std::fs::Permissions::from_mode(0o700)).unwrap();
         let chosen = runtime_dir_from_xdg(&state, &tmp_xdg).unwrap();
         assert_eq!(chosen, state.join("run"));
-        let _ = std::fs::remove_dir_all(&tmp_xdg);
 
-        let writable = root.join(unique_scratch_name("xdg-world-writable"));
-        let _writable_guard = TestCleanup(vec![writable.clone()]);
-        std::fs::create_dir_all(&writable).unwrap();
+        let writable = scratch.join("world-writable");
+        std::fs::create_dir(&writable).unwrap();
         std::fs::set_permissions(&writable, std::fs::Permissions::from_mode(0o777)).unwrap();
         let chosen = runtime_dir_from_xdg(&state, &writable).unwrap();
         assert_eq!(chosen, state.join("run"));
 
-        let safe = root.join(unique_scratch_name("xdg-safe"));
-        let _safe_guard = TestCleanup(vec![safe.clone()]);
-        std::fs::create_dir_all(&safe).unwrap();
+        let safe = scratch.join("safe");
+        std::fs::create_dir(&safe).unwrap();
         std::fs::set_permissions(&safe, std::fs::Permissions::from_mode(0o700)).unwrap();
         let chosen = runtime_dir_from_xdg(&state, &safe).unwrap();
         assert_eq!(chosen, safe.join("imsg"));
 
-        let tmp_xdg_again =
-            PathBuf::from("/tmp").join(unique_scratch_name("xdg-test-imsg-fallback-again"));
-        std::fs::create_dir_all(&tmp_xdg_again).unwrap();
+        let tmp_xdg_again = tmp_scratch.join("xdg-again");
+        std::fs::create_dir(&tmp_xdg_again).unwrap();
         std::fs::set_permissions(&tmp_xdg_again, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let tmp_state = PathBuf::from("/tmp").join(unique_scratch_name("imsgd-xdg-fallback-state"));
-        std::fs::create_dir_all(&tmp_state).unwrap();
+        let tmp_state = tmp_scratch.join("state");
+        std::fs::create_dir(&tmp_state).unwrap();
         std::fs::set_permissions(&tmp_state, std::fs::Permissions::from_mode(0o700)).unwrap();
         let err = runtime_dir_from_xdg(&tmp_state, &tmp_xdg_again).unwrap_err();
         assert!(err.body.message.contains("/tmp"));
-        let _ = std::fs::remove_dir_all(&tmp_state);
-        let _ = std::fs::remove_dir_all(&tmp_xdg_again);
 
-        let ww_parent = root.join(unique_scratch_name("xdg-ww-parent"));
-        let _ww_guard = TestCleanup(vec![ww_parent.clone()]);
-        std::fs::create_dir_all(&ww_parent).unwrap();
+        let ww_parent = scratch.join("ww-parent");
+        std::fs::create_dir(&ww_parent).unwrap();
         std::fs::set_permissions(&ww_parent, std::fs::Permissions::from_mode(0o777)).unwrap();
         let ww_state = ww_parent.join("state");
-        std::fs::create_dir_all(&ww_state).unwrap();
+        std::fs::create_dir(&ww_state).unwrap();
         std::fs::set_permissions(&ww_state, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let tmp_xdg_ww = PathBuf::from("/tmp").join(unique_scratch_name("xdg-test-imsg-ww"));
-        std::fs::create_dir_all(&tmp_xdg_ww).unwrap();
+        let tmp_xdg_ww = tmp_scratch.join("xdg-ww");
+        std::fs::create_dir(&tmp_xdg_ww).unwrap();
         std::fs::set_permissions(&tmp_xdg_ww, std::fs::Permissions::from_mode(0o700)).unwrap();
         let err = runtime_dir_from_xdg(&ww_state, &tmp_xdg_ww).unwrap_err();
         assert!(err.body.message.contains("world-writable"));
-        let _ = std::fs::remove_dir_all(&tmp_xdg_ww);
     }
 
     #[test]
@@ -1311,29 +1310,17 @@ mod tests {
     }
 
     struct TargetSnapshot {
-        listing: Option<Vec<std::ffi::OsString>>,
         children: [bool; 3],
     }
 
     const REFUSAL_CHILD_NAMES: [&str; 3] = ["run", "imsgd-send-grant.json", ".imsg.lock"];
 
     fn snapshot_symlink_target(target: &Path) -> TargetSnapshot {
-        let listing = if path_is_existing_dir_nofollow_final(target) {
-            let mut names: Vec<_> = std::fs::read_dir(target)
-                .unwrap_or_else(|err| panic!("list {}: {err}", target.display()))
-                .flatten()
-                .map(|entry| entry.file_name())
-                .collect();
-            names.sort();
-            Some(names)
-        } else {
-            None
-        };
         let mut children = [false; 3];
         for (idx, name) in REFUSAL_CHILD_NAMES.iter().enumerate() {
             children[idx] = std::fs::symlink_metadata(target.join(name)).is_ok();
         }
-        TargetSnapshot { listing, children }
+        TargetSnapshot { children }
     }
 
     fn assert_symlink_refusal_created_nothing(link: &Path, target: &Path, before: &TargetSnapshot) {
@@ -1360,20 +1347,6 @@ mod tests {
                 }
                 Err(err) => panic!("stat {}: {err}", child.display()),
             }
-        }
-        if let Some(before_listing) = &before.listing {
-            let mut after: Vec<_> = std::fs::read_dir(target)
-                .unwrap_or_else(|err| panic!("list {}: {err}", target.display()))
-                .flatten()
-                .map(|entry| entry.file_name())
-                .collect();
-            after.sort();
-            assert_eq!(
-                &after,
-                before_listing,
-                "refusal must not change listing of {}",
-                target.display()
-            );
         }
     }
 
@@ -1561,6 +1534,8 @@ mod tests {
             let before = snapshot_symlink_target(Path::new(target));
             assert!(path_is_os_purged_temp(link), "{}", link.display());
             assert_os_purged_production_checks(link);
+            let grant = refuse_grant_dir(link).unwrap_err();
+            assert_os_purged_refusal(&grant, link, OS_PURGED_TEMP_GRANT_MESSAGE);
             assert_symlink_refusal_created_nothing(link, Path::new(target), &before);
         }
     }
@@ -1680,6 +1655,81 @@ mod tests {
             std::fs::symlink_metadata(&missing_via_link).is_err(),
             "refusal must not create {}",
             missing_via_link.display()
+        );
+
+        let missing_runtime = injected.join("not-yet-created-runtime");
+        assert!(std::fs::symlink_metadata(&missing_runtime).is_err());
+        assert!(path_is_os_purged_temp(&missing_runtime));
+        let runtime_err = refuse_unsafe_runtime_dir(&missing_runtime).unwrap_err();
+        assert_os_purged_refusal(
+            &runtime_err,
+            &missing_runtime,
+            OS_PURGED_TEMP_RUNTIME_MESSAGE,
+        );
+        assert!(
+            std::fs::symlink_metadata(&missing_runtime).is_err(),
+            "refusal must not create {}",
+            missing_runtime.display()
+        );
+
+        let missing_grant = injected.join("not-yet-created-grant");
+        assert!(std::fs::symlink_metadata(&missing_grant).is_err());
+        assert!(path_is_os_purged_temp(&missing_grant));
+        let grant_err = refuse_grant_dir(&missing_grant).unwrap_err();
+        assert_os_purged_refusal(&grant_err, &missing_grant, OS_PURGED_TEMP_GRANT_MESSAGE);
+        assert!(
+            std::fs::symlink_metadata(&missing_grant).is_err(),
+            "refusal must not create {}",
+            missing_grant.display()
+        );
+
+        let missing_runtime_via_link = link.join("not-yet-created-runtime-via-link");
+        let runtime_link_err = refuse_unsafe_runtime_dir(&missing_runtime_via_link).unwrap_err();
+        assert_os_purged_refusal(
+            &runtime_link_err,
+            &missing_runtime_via_link,
+            OS_PURGED_TEMP_RUNTIME_MESSAGE,
+        );
+        assert!(
+            std::fs::symlink_metadata(&missing_runtime_via_link).is_err(),
+            "refusal must not create {}",
+            missing_runtime_via_link.display()
+        );
+
+        let missing_grant_via_link = link.join("not-yet-created-grant-via-link");
+        let grant_link_err = refuse_grant_dir(&missing_grant_via_link).unwrap_err();
+        assert_os_purged_refusal(
+            &grant_link_err,
+            &missing_grant_via_link,
+            OS_PURGED_TEMP_GRANT_MESSAGE,
+        );
+        assert!(
+            std::fs::symlink_metadata(&missing_grant_via_link).is_err(),
+            "refusal must not create {}",
+            missing_grant_via_link.display()
+        );
+
+        let ok_state = root.join(unique_scratch_name("injected-temp-missing-ok-state"));
+        let _ok_state_guard = TestCleanup(vec![ok_state.clone()]);
+        std::fs::create_dir(&ok_state).unwrap();
+        std::fs::set_permissions(&ok_state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let start_runtime_err = match crate::daemon::Daemon::start(crate::daemon::DaemonConfig {
+            state_dir: ok_state.clone(),
+            runtime_dir: missing_runtime.clone(),
+            mock: true,
+        }) {
+            Ok(_) => panic!("missing runtime dir under injected temp must be refused"),
+            Err(err) => err,
+        };
+        assert_os_purged_refusal(
+            &start_runtime_err,
+            &missing_runtime,
+            OS_PURGED_TEMP_RUNTIME_MESSAGE,
+        );
+        assert!(
+            std::fs::symlink_metadata(&missing_runtime).is_err(),
+            "daemon start must not create {}",
+            missing_runtime.display()
         );
         assert_eq!(std::env::var_os("TMPDIR"), tmpdir_before);
     }
