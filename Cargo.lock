@@ -725,6 +725,7 @@ version = "0.2.0"
 dependencies = [
  "hex",
  "imsg",
+ "libc",
  "rustix",
  "serde",
  "serde_json",

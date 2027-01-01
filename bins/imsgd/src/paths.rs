@@ -77,12 +77,8 @@ fn runtime_dir_from_xdg(state_dir: &Path, xdg: &Path) -> Result<PathBuf> {
 /// State directory used for the socket fallback must be owned by the
 /// daemon user, outside `/tmp`, and not sit under a world-writable parent.
 pub fn refuse_state_dir_for_runtime(state_dir: &Path) -> Result<()> {
-    if path_is_under_tmp(state_dir)
-        || state_dir
-            .canonicalize()
-            .ok()
-            .is_some_and(|p| path_is_under_tmp(&p))
-    {
+    refuse_symlink_loop(state_dir)?;
+    if path_is_under_tmp(state_dir) {
         return Err(DaemonError::new(
             "IMSG_INVALID_ARGUMENT",
             "state directory must not be under /tmp",
@@ -182,9 +178,28 @@ fn canonicalize_ancestor(path: &Path) -> Result<PathBuf> {
     })
 }
 
+/// True when `path` is a tmp root or canonicalizes to one. Canonicalize
+/// failure is left to the caller so a symlink loop still reports that error.
+fn path_resolves_under_tmp_root(path: &Path) -> bool {
+    if path_is_under_tmp_root(path) {
+        return true;
+    }
+    path.canonicalize()
+        .ok()
+        .is_some_and(|canon| path_is_under_tmp_root(&canon))
+}
+
 /// Walk every ancestor of `dir` after canonicalize. Fail closed.
 pub fn refuse_ancestors(dir: &Path) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
+    refuse_symlink_loop(dir)?;
+    if path_resolves_under_tmp_root(dir) {
+        return Err(DaemonError::new(
+            "IMSG_INVALID_ARGUMENT",
+            "ancestor path must not be under /tmp",
+            false,
+        ));
+    }
     let daemon_uid = rustix::process::geteuid().as_raw();
     let start = match stat_ancestor(dir)? {
         Some(_) => canonicalize_ancestor(dir)?,
@@ -320,7 +335,14 @@ fn preview_payload_json(payload: &serde_json::Value) -> String {
 fn is_bidi_or_separator(code: u32) -> bool {
     matches!(
         code,
-        0x061C | 0x200E | 0x200F | 0x2028 | 0x2029 | 0x202A..=0x202E | 0x2066..=0x2069
+        0x061C
+            | 0x200B..=0x200F
+            | 0x2028
+            | 0x2029
+            | 0x202A..=0x202E
+            | 0x2060
+            | 0x2066..=0x2069
+            | 0xFEFF
     )
 }
 
@@ -345,9 +367,8 @@ pub fn escape_preview_text(input: &str) -> String {
 }
 
 fn refuse_unsafe_runtime_dir(dir: &Path) -> Result<()> {
-    let raw = dir.to_path_buf();
-    let canon = dir.canonicalize().unwrap_or(raw);
-    if path_is_under_tmp(&canon) || path_is_under_tmp(dir) {
+    refuse_symlink_loop(dir)?;
+    if path_is_under_tmp(dir) {
         return Err(DaemonError::new(
             "IMSG_INVALID_ARGUMENT",
             "runtime directory must not be under /tmp",
@@ -382,8 +403,8 @@ fn refuse_unsafe_runtime_dir(dir: &Path) -> Result<()> {
 /// not `0700`, not owned by this process, or sits under `/tmp`.
 pub fn refuse_grant_dir(dir: &Path) -> Result<()> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let canon = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-    if path_is_under_tmp(&canon) || path_is_under_tmp(dir) {
+    refuse_symlink_loop(dir)?;
+    if path_is_under_tmp(dir) {
         return Err(DaemonError::new(
             "IMSG_INVALID_ARGUMENT",
             "grant directory must not be under /tmp",
@@ -425,6 +446,15 @@ pub fn refuse_grant_dir(dir: &Path) -> Result<()> {
     }
     refuse_ancestors(dir)?;
     Ok(())
+}
+
+fn refuse_symlink_loop(path: &Path) -> Result<()> {
+    match path.canonicalize() {
+        Err(err) if err.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) => Err(
+            DaemonError::new("IMSG_INVALID_ARGUMENT", "symlink loop in path", false),
+        ),
+        _ => Ok(()),
+    }
 }
 
 fn path_is_under_tmp(path: &Path) -> bool {
@@ -713,13 +743,23 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    fn ensure_shared_test_root(root: &Path) {
+        if let Some(parent) = root.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        match std::fs::create_dir(root) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => panic!("create shared test root {}: {err}", root.display()),
+        }
+    }
+
     #[test]
     fn unsafe_xdg_runtime_dir_falls_back_to_state_run() {
         let root = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".into()))
             .join(".cache")
             .join("imsgd-tests");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        ensure_shared_test_root(&root);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -785,13 +825,7 @@ mod tests {
         std::fs::set_permissions(&tmp_xdg_ww, std::fs::Permissions::from_mode(0o700)).unwrap();
         let err = runtime_dir_from_xdg(&ww_state, &tmp_xdg_ww).unwrap_err();
         assert!(err.body.message.contains("world-writable"));
-        let _ = std::fs::set_permissions(&ww_parent, std::fs::Permissions::from_mode(0o700));
-        let _ = std::fs::remove_dir_all(&ww_parent);
         let _ = std::fs::remove_dir_all(&tmp_xdg_ww);
-        let _ = std::fs::set_permissions(&writable, std::fs::Permissions::from_mode(0o700));
-        let _ = std::fs::remove_dir_all(&writable);
-        let _ = std::fs::remove_dir_all(&safe);
-        let _ = std::fs::remove_dir_all(&state);
     }
 
     #[test]
@@ -835,8 +869,7 @@ mod tests {
                 PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".into()))
                     .join(".cache")
                     .join("imsgd-tests");
-            std::fs::create_dir_all(&link_root).unwrap();
-            std::fs::set_permissions(&link_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+            ensure_shared_test_root(&link_root);
             let link = link_root.join(format!("tmp-link-{nanos}-{}", std::process::id()));
             let _guard = TestCleanup(vec![link.clone(), dir.clone()]);
             let _ = std::fs::remove_file(&link);
@@ -848,8 +881,6 @@ mod tests {
             );
             let err = refuse_grant_dir(&link).unwrap_err();
             assert_eq!(err.body.code, "IMSG_INVALID_ARGUMENT");
-            let _ = std::fs::remove_file(&link);
-            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
@@ -878,8 +909,7 @@ mod tests {
         let root = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".into()))
             .join(".cache")
             .join("imsgd-tests");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        ensure_shared_test_root(&root);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -893,8 +923,6 @@ mod tests {
         std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::set_permissions(&grand, std::fs::Permissions::from_mode(0o777)).unwrap();
         let err = refuse_grant_dir(&dir).unwrap_err();
-        let _ = std::fs::set_permissions(&grand, std::fs::Permissions::from_mode(0o700));
-        let _ = std::fs::remove_dir_all(&grand);
         assert_eq!(err.body.code, "IMSG_INVALID_ARGUMENT");
         assert!(
             err.body.message.contains("world-writable"),
@@ -965,7 +993,7 @@ mod tests {
         let root = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".into()))
             .join(".cache")
             .join("imsgd-tests");
-        std::fs::create_dir_all(&root).unwrap();
+        ensure_shared_test_root(&root);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -989,7 +1017,7 @@ mod tests {
         let root = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".into()))
             .join(".cache")
             .join("imsgd-tests");
-        std::fs::create_dir_all(&root).unwrap();
+        ensure_shared_test_root(&root);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -1003,31 +1031,115 @@ mod tests {
         symlink(&a, &b).unwrap();
         let grant_err = refuse_grant_dir(&a).unwrap_err();
         assert_eq!(grant_err.body.code, "IMSG_INVALID_ARGUMENT");
-        assert_eq!(
-            grant_err.body.message, "grant directory must not be under /tmp",
-            "symlink loop must fail closed: {}",
-            grant_err.body.message
-        );
+        assert_eq!(grant_err.body.message, "symlink loop in path");
         let ancestor_err = refuse_ancestors(&a).unwrap_err();
         assert_eq!(ancestor_err.body.code, "IMSG_INVALID_ARGUMENT");
-        assert!(
-            ancestor_err.body.message.contains("canonicalize"),
+        assert_eq!(ancestor_err.body.message, "symlink loop in path");
+        let state_err = refuse_state_dir_for_runtime(&a).unwrap_err();
+        assert_eq!(state_err.body.message, "symlink loop in path");
+        let runtime_err = refuse_unsafe_runtime_dir(&a).unwrap_err();
+        assert_eq!(runtime_err.body.message, "symlink loop in path");
+    }
+
+    fn assert_production_checks_refuse(path: &Path) {
+        let runtime = refuse_unsafe_runtime_dir(path).unwrap_err();
+        assert_eq!(
+            runtime.body.code,
+            "IMSG_INVALID_ARGUMENT",
             "{}",
-            ancestor_err.body.message
+            path.display()
         );
+        let state = refuse_state_dir_for_runtime(path).unwrap_err();
+        assert_eq!(
+            state.body.code,
+            "IMSG_INVALID_ARGUMENT",
+            "{}",
+            path.display()
+        );
+        let grant = refuse_grant_dir(path).unwrap_err();
+        assert_eq!(
+            grant.body.code,
+            "IMSG_INVALID_ARGUMENT",
+            "{}",
+            path.display()
+        );
+        let ancestors = refuse_ancestors(path).unwrap_err();
+        assert_eq!(
+            ancestors.body.code,
+            "IMSG_INVALID_ARGUMENT",
+            "{}",
+            path.display()
+        );
+    }
+
+    #[test]
+    fn private_tmp_literals_are_refused_by_production_checks() {
+        for path in [
+            "/private/tmp",
+            "/private/tmp/imsg-runtime",
+            "/private/var/tmp",
+            "/private/var/tmp/imsg-runtime",
+        ] {
+            let path = Path::new(path);
+            assert!(path_is_under_tmp(path), "{}", path.display());
+            assert_production_checks_refuse(path);
+            let grant = refuse_grant_dir(path).unwrap_err();
+            assert!(
+                grant.body.message.contains("/tmp"),
+                "{}: {}",
+                path.display(),
+                grant.body.message
+            );
+            let ancestors = refuse_ancestors(path).unwrap_err();
+            assert!(
+                ancestors.body.message.contains("/tmp"),
+                "{}: {}",
+                path.display(),
+                ancestors.body.message
+            );
+        }
+    }
+
+    #[test]
+    fn symlinks_into_private_tmp_are_refused_by_production_checks() {
+        use std::os::unix::fs::symlink;
+        let root = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".into()))
+            .join(".cache")
+            .join("imsgd-tests");
+        ensure_shared_test_root(&root);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_link = root.join(format!("private-tmp-{nanos}-{}", std::process::id()));
+        let var_link = root.join(format!("private-var-tmp-{nanos}-{}", std::process::id()));
+        let _guard = TestCleanup(vec![tmp_link.clone(), var_link.clone()]);
+        let _ = std::fs::remove_file(&tmp_link);
+        let _ = std::fs::remove_file(&var_link);
+        symlink("/private/tmp", &tmp_link).unwrap();
+        symlink("/private/var/tmp", &var_link).unwrap();
+        assert_production_checks_refuse(&tmp_link);
+        assert_production_checks_refuse(&var_link);
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_tmp_canonicalizes_to_private_tmp_and_is_refused() {
-        let canon = Path::new("/tmp").canonicalize().expect("canonicalize /tmp");
-        assert!(
-            canon == Path::new("/private/tmp") || canon.starts_with("/private/tmp"),
-            "{}",
-            canon.display()
-        );
-        assert!(path_is_under_tmp(Path::new("/tmp")));
-        assert!(path_is_under_tmp(&canon));
+        for (raw, private) in [("/tmp", "/private/tmp"), ("/var/tmp", "/private/var/tmp")] {
+            let canon = Path::new(raw)
+                .canonicalize()
+                .expect("canonicalize tmp root");
+            assert!(
+                canon == Path::new(private) || canon.starts_with(format!("{private}/")),
+                "{} -> {}",
+                raw,
+                canon.display()
+            );
+            assert!(path_is_under_tmp(Path::new(raw)));
+            assert!(path_is_under_tmp(&canon));
+            assert_production_checks_refuse(Path::new(raw));
+            assert_production_checks_refuse(&canon);
+        }
     }
 
     struct TestCleanup(Vec<PathBuf>);
@@ -1052,6 +1164,11 @@ mod tests {
             ("mark-200e", '\u{200E}'),
             ("mark-200f", '\u{200F}'),
             ("mark-061c", '\u{061C}'),
+            ("zwsp-200b", '\u{200B}'),
+            ("zwnj-200c", '\u{200C}'),
+            ("zwj-200d", '\u{200D}'),
+            ("wj-2060", '\u{2060}'),
+            ("bom-feff", '\u{FEFF}'),
             ("sep-2028", '\u{2028}'),
             ("sep-2029", '\u{2029}'),
         ];
@@ -1107,8 +1224,7 @@ mod tests {
         let root = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".into()))
             .join(".cache")
             .join("imsgd-tests");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        ensure_shared_test_root(&root);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -1121,15 +1237,12 @@ mod tests {
         std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o000)).unwrap();
         let denied = refuse_ancestors(&child);
-        let _ = std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700));
-        let _ = std::fs::remove_dir_all(&parent);
         let denied = denied.unwrap_err();
         assert_eq!(denied.body.code, "IMSG_INVALID_ARGUMENT");
 
         let _ = std::fs::remove_file(&dangling);
         symlink(root.join("missing-ancestor-target"), &dangling).unwrap();
         let canon_err = refuse_ancestors(&dangling).unwrap_err();
-        let _ = std::fs::remove_file(&dangling);
         assert_eq!(canon_err.body.code, "IMSG_INVALID_ARGUMENT");
         assert!(
             canon_err.body.message.contains("canonicalize"),

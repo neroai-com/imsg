@@ -1098,6 +1098,13 @@ fn read_grant_nofollow(path: &Path) -> Result<Vec<u8>> {
     read_grant_nofollow_uid(path, rustix::process::geteuid().as_raw())
 }
 
+fn open_grant_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(imsg::store::unix_nofollow_flag())
+        .open(path)
+}
+
 fn refuse_grant_owner(file_uid: u32, expected_uid: u32) -> Result<()> {
     if file_uid != expected_uid {
         return Err(DaemonError::new(
@@ -1110,20 +1117,16 @@ fn refuse_grant_owner(file_uid: u32, expected_uid: u32) -> Result<()> {
 }
 
 fn read_grant_nofollow_uid(path: &Path, expected_uid: u32) -> Result<Vec<u8>> {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(imsg::store::unix_nofollow_flag())
-        .open(path)
-        .map_err(|e| {
-            DaemonError::new(
-                "IMSG_APPROVAL_REQUIRED",
-                format!(
-                    "missing or unreadable send-grant file {}: {e}",
-                    path.display()
-                ),
-                false,
-            )
-        })?;
+    let file = open_grant_nofollow(path).map_err(|e| {
+        DaemonError::new(
+            "IMSG_APPROVAL_REQUIRED",
+            format!(
+                "missing or unreadable send-grant file {}: {e}",
+                path.display()
+            ),
+            false,
+        )
+    })?;
     let meta = file.metadata().map_err(|e| {
         DaemonError::new(
             "IMSG_APPROVAL_INVALID",
@@ -1603,9 +1606,17 @@ mod tests {
     impl Drop for TempState {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
-            if let Some(parent) = self.0.parent() {
-                let _ = std::fs::remove_dir(parent);
-            }
+        }
+    }
+
+    fn ensure_shared_test_root(root: &Path) {
+        if let Some(parent) = root.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        match std::fs::create_dir(root) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => panic!("create shared test root {}: {err}", root.display()),
         }
     }
 
@@ -1617,8 +1628,7 @@ mod tests {
         let root = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".into()))
             .join(".cache")
             .join("imsgd-tests");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        ensure_shared_test_root(&root);
         let dir = root.join(format!("imsgd-grant-{}-{}", std::process::id(), nanos));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1819,24 +1829,30 @@ mod tests {
         assert_grant_unconsumed_and_unsent(&state, &daemon);
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
-    fn macos_grant_open_uses_o_nofollow() {
-        assert_eq!(imsg::store::unix_nofollow_flag(), 0x100);
+    fn grant_nofollow_open_rejects_symlink_with_eloop() {
+        assert_eq!(
+            imsg::store::unix_nofollow_flag(),
+            libc::O_NOFOLLOW,
+            "production O_NOFOLLOW must match libc::O_NOFOLLOW"
+        );
         let state = temp_state();
-        let daemon = start_grant_daemon(&state);
         let target = state.join("grant-target.json");
-        let body = json!({
-            "draft_id": "draft-1",
-            "expires_at": unix_now_secs().saturating_add(60),
-        });
-        std::fs::write(&target, serde_json::to_vec(&body).unwrap()).unwrap();
+        std::fs::write(&target, b"{}").unwrap();
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
-        symlink(&target, state.join("imsgd-send-grant.json")).unwrap();
-        let err = consume_ok(&state).unwrap_err();
-        assert_eq!(err.body.code, "IMSG_APPROVAL_INVALID");
-        assert!(err.body.message.contains("symlink"));
-        assert_grant_unconsumed_and_unsent(&state, &daemon);
+        let link = state.join("grant-nofollow-link.json");
+        symlink(&target, &link).unwrap();
+        let raw = open_grant_nofollow(&link).unwrap_err();
+        assert_eq!(raw.raw_os_error(), Some(libc::ELOOP));
+        let err = read_grant_nofollow(&link).unwrap_err();
+        assert_eq!(err.body.code, "IMSG_APPROVAL_REQUIRED");
+        assert!(
+            err.body
+                .message
+                .contains(&format!("os error {}", libc::ELOOP)),
+            "{}",
+            err.body.message
+        );
     }
 
     #[test]
@@ -1973,7 +1989,7 @@ mod tests {
         let root = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".into()))
             .join(".cache")
             .join("imsgd-tests");
-        std::fs::create_dir_all(&root).unwrap();
+        ensure_shared_test_root(&root);
         let parent = root.join(format!(
             "imsgd-ww-parent-{}-{}",
             std::process::id(),
@@ -2005,8 +2021,6 @@ mod tests {
                 err.body.message
             ),
         }
-        let _ = std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700));
-        let _ = std::fs::remove_dir_all(&parent);
     }
 
     #[test]

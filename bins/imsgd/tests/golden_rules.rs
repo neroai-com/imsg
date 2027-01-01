@@ -12,8 +12,14 @@ fn test_state_root() -> PathBuf {
     let root = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".into()))
         .join(".cache")
         .join("imsgd-tests");
-    std::fs::create_dir_all(&root).unwrap();
-    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    if let Some(parent) = root.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    match std::fs::create_dir(&root) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(err) => panic!("create shared test root {}: {err}", root.display()),
+    }
     root
 }
 
@@ -47,9 +53,6 @@ impl AsRef<std::ffi::OsStr> for TempState {
 impl Drop for TempState {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
-        if let Some(parent) = self.0.parent() {
-            let _ = std::fs::remove_dir(parent);
-        }
     }
 }
 
@@ -1264,6 +1267,14 @@ fn grant_send_prints_preview_before_the_yn_prompt() {
     assert!(
         before_answer.contains("preview-before-prompt-subject"),
         "preview subject missing before prompt: {before_answer:?}"
+    );
+    let recipient_at = before_answer
+        .find("tel:+15550100")
+        .or_else(|| before_answer.find("+15550100"))
+        .unwrap_or_else(|| panic!("preview recipient missing before prompt: {before_answer:?}"));
+    assert!(
+        recipient_at < prompt_at,
+        "preview recipient must appear before the y/N prompt: {before_answer:?}"
     );
     master.write_all(b"n\n").expect("decline grant on pty");
     let declined = child.wait_with_output().expect("grant-send decline output");

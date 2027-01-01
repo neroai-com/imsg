@@ -91,7 +91,10 @@ mod tests {
         let (a, _b) = UnixStream::pair().unwrap();
         let uid = peer_uid(&a).unwrap();
         assert_eq!(uid, daemon_uid());
-        authorize_peer(&a).unwrap();
+        assert_eq!(authorize_peer(&a).unwrap(), daemon_uid());
+        let err = authorize_uids(daemon_uid().wrapping_add(1), daemon_uid()).unwrap_err();
+        assert_eq!(err.body.code, "IMSG_INVALID_ARGUMENT");
+        assert!(err.body.message.contains("peer uid"));
     }
 
     #[cfg(target_os = "macos")]
@@ -100,5 +103,9 @@ mod tests {
         let (a, _b) = UnixStream::pair().unwrap();
         let uid = peer_uid(&a).expect("getpeereid / LOCAL_PEERCRED");
         assert_eq!(uid, daemon_uid());
+        assert_eq!(authorize_peer(&a).unwrap(), daemon_uid());
+        let err = authorize_uids(daemon_uid().wrapping_add(1), daemon_uid()).unwrap_err();
+        assert_eq!(err.body.code, "IMSG_INVALID_ARGUMENT");
+        assert!(err.body.message.contains("peer uid"));
     }
 }
